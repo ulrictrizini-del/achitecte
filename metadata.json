@@ -1,0 +1,8 @@
+{
+  "name": "AI Project Architect Studio",
+  "description": "Studio intelligent de cadrage, d'architecture et de génération de projets numériques.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,342 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // Single-owner private studio restriction
+    function isAuthorizedOwner() {
+      return isVerified() && request.auth.token.email == 'gabaski484@gmail.com';
+    }
+
+    function isAdmin() {
+      return isAuthorizedOwner();
+    }
+
+    // Validation Blueprints
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'role', 'photoURL', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.role in ['user', 'architect', 'admin']
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminRecord(data) {
+      return data.keys().hasAll(['uid', 'email', 'grantedBy', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'grantedBy', 'createdAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && isValidId(data.grantedBy)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidProjectRecord(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'name', 'status', 'ambitionLevel', 'targetAI', 'projectTypes', 'promptsCount', 'framingData', 'outputs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'name', 'brandName', 'status', 'ambitionLevel', 'sector', 'targetAI', 'projectTypes', 'promptsCount', 'framingData', 'outputs', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 200
+        && (!('brandName' in data) || (data.brandName is string && data.brandName.size() <= 200))
+        && data.status in ['preparation', 'cadre', 'prompt_genere', 'finalise', 'archive']
+        && data.ambitionLevel in ['simple', 'professionnel', 'avance', 'entreprise']
+        && (!('sector' in data) || (data.sector is string && data.sector.size() <= 160))
+        && data.targetAI is string && data.targetAI.size() >= 1 && data.targetAI.size() <= 80
+        && data.projectTypes is list && data.projectTypes.size() <= 30
+        && (data.projectTypes.size() == 0 || data.projectTypes[0] is string)
+        && data.promptsCount is int && data.promptsCount >= 0 && data.promptsCount <= 10000
+        && data.framingData is map && data.framingData.keys().size() <= 40
+        && data.outputs is map && data.outputs.keys().size() <= 30
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCatalogItem(data) {
+      return data.keys().hasAll(['id', 'kind', 'title', 'category', 'isActive', 'sortOrder', 'metadata', 'updatedBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'kind', 'title', 'category', 'description', 'isActive', 'sortOrder', 'metadata', 'updatedBy', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.kind in ['project_type', 'assemblage', 'feature', 'tool', 'architecture', 'technology', 'ai_provider', 'builder_platform', 'prompt_template', 'generation_rule', 'design_style', 'guide_template', 'marketing_template', 'budget_template']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 120
+        && (!('description' in data) || (data.description is string && data.description.size() <= 2000))
+        && data.isActive is bool
+        && data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 100000
+        && data.metadata is map && data.metadata.keys().size() <= 30
+        && isValidId(data.updatedBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGenerationHistory(data) {
+      return data.keys().hasAll(['id', 'userId', 'projectId', 'generationType', 'targetAI', 'summary', 'mode', 'createdAt'])
+        && data.keys().hasOnly(['id', 'userId', 'projectId', 'generationType', 'targetAI', 'summary', 'mode', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.userId)
+        && isValidId(data.projectId)
+        && data.generationType in ['workflow_analysis', 'architecture', 'recommendations', 'prompt', 'existing_analysis', 'update_prompt', 'guide', 'marketing', 'dossier', 'project_audit']
+        && data.targetAI is string && data.targetAI.size() >= 1 && data.targetAI.size() <= 80
+        && data.summary is string && data.summary.size() <= 1000
+        && data.mode in ['gemini_ai', 'offline_engine']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidActivityLog(data) {
+      return data.keys().hasAll(['id', 'userId', 'action', 'entityType', 'entityId', 'details', 'createdAt'])
+        && data.keys().hasOnly(['id', 'userId', 'action', 'entityType', 'entityId', 'details', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.userId)
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 120
+        && data.entityType is string && data.entityType.size() >= 1 && data.entityType.size() <= 60
+        && data.entityId is string && data.entityId.size() >= 1 && data.entityId.size() <= 128
+        && data.details is string && data.details.size() <= 500
+        && data.createdAt is timestamp;
+    }
+
+    function isValidStudioSettings(data) {
+      return data.keys().hasAll(['id', 'scope', 'defaultAIModel', 'defaultTargetBuilder', 'offlineSyncEnabled', 'allowCustomCatalog', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'scope', 'defaultAIModel', 'defaultTargetBuilder', 'offlineSyncEnabled', 'allowCustomCatalog', 'updatedBy', 'updatedAt'])
+        && isValidId(data.id)
+        && data.scope in ['public', 'admin']
+        && data.defaultAIModel is string && data.defaultAIModel.size() >= 1 && data.defaultAIModel.size() <= 80
+        && data.defaultTargetBuilder is string && data.defaultTargetBuilder.size() >= 1 && data.defaultTargetBuilder.size() <= 80
+        && data.offlineSyncEnabled is bool
+        && data.allowCustomCatalog is bool
+        && isValidId(data.updatedBy)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVaultEnvelope(data) {
+      return data.keys().hasAll(['id', 'ownerUid', 'projectId', 'serviceId', 'fieldKey', 'algorithm', 'keyDerivation', 'iv', 'tag', 'ciphertext', 'maskedPreview', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerUid', 'projectId', 'serviceId', 'fieldKey', 'algorithm', 'keyDerivation', 'iv', 'tag', 'ciphertext', 'maskedPreview', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.ownerUid)
+        && isValidId(data.projectId)
+        && data.serviceId is string && data.serviceId.size() >= 1 && data.serviceId.size() <= 60
+        && data.fieldKey is string && data.fieldKey.size() >= 1 && data.fieldKey.size() <= 80
+        && data.algorithm == 'aes-256-gcm'
+        && data.keyDerivation == 'scrypt-v1'
+        && data.iv is string && data.iv.size() >= 12 && data.iv.size() <= 64
+        && data.tag is string && data.tag.size() >= 16 && data.tag.size() <= 64
+        && data.ciphertext is string && data.ciphertext.size() >= 1 && data.ciphertext.size() <= 32000
+        && data.maskedPreview is string && data.maskedPreview.size() <= 32
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProjectAuditRecord(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'linkedProjectId', 'title', 'sourceMode', 'sourceLabel', 'sourceMeta', 'expectations', 'appliedPatchesHistory', 'versions', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'linkedProjectId', 'title', 'sourceMode', 'sourceLabel', 'sourceMeta', 'expectations', 'latestReport', 'appliedPatchesHistory', 'lastVerification', 'versions', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && isValidId(data.linkedProjectId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.sourceMode in ['zip', 'github', 'url']
+        && data.sourceLabel is string && data.sourceLabel.size() >= 1 && data.sourceLabel.size() <= 500
+        && data.sourceMeta is map && data.sourceMeta.keys().size() <= 20
+        && data.expectations is map && data.expectations.keys().size() <= 15
+        && (!('latestReport' in data) || data.latestReport == null || (data.latestReport is map && data.latestReport.keys().size() <= 25))
+        && data.appliedPatchesHistory is list && data.appliedPatchesHistory.size() <= 50
+        && (data.appliedPatchesHistory.size() == 0 || data.appliedPatchesHistory[0] is map)
+        && (!('lastVerification' in data) || data.lastVerification == null || (data.lastVerification is map && data.lastVerification.keys().size() <= 20))
+        && data.versions is list && data.versions.size() <= 20
+        && (data.versions.size() == 0 || data.versions[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Users Collection (Single-owner only)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isAuthorizedOwner() && isOwner(userId);
+      allow list: if isAuthorizedOwner();
+      allow create: if isAuthorizedOwner()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == userId
+        && incoming().role in ['user', 'admin']
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAuthorizedOwner()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'role', 'updatedAt']);
+      allow delete: if isValidId(userId) && isAuthorizedOwner() && isOwner(userId);
+    }
+
+    // Admins Collection (Single-owner only)
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && isAuthorizedOwner();
+      allow list: if isAuthorizedOwner();
+      allow create: if isValidId(userId) && isAuthorizedOwner() && isValidAdminRecord(incoming()) && incoming().createdAt == request.time;
+      allow update: if isValidId(userId) && isAuthorizedOwner() && isValidAdminRecord(incoming()) && incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(userId) && isAuthorizedOwner();
+    }
+
+    // Projects Collection (Single-owner private vault)
+    match /projects/{projectId} {
+      allow get: if isValidId(projectId) && isAuthorizedOwner() && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isAuthorizedOwner() && existing().ownerId == request.auth.uid;
+      allow create: if isAuthorizedOwner()
+        && isValidId(projectId)
+        && isValidProjectRecord(incoming())
+        && incoming().id == projectId
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAuthorizedOwner()
+        && isValidId(projectId)
+        && isValidProjectRecord(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && existing().ownerId == request.auth.uid
+        && (
+          (existing().status != 'archive' && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'brandName', 'status', 'ambitionLevel', 'sector', 'targetAI',
+            'projectTypes', 'promptsCount', 'framingData', 'outputs', 'updatedAt'
+          ])) ||
+          (existing().status == 'archive' && incoming().status == 'preparation' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+        );
+      allow delete: if isAuthorizedOwner() && isValidId(projectId) && (resource == null || existing().ownerId == request.auth.uid);
+    }
+
+    // Extensible Studio Catalog (Single-owner only)
+    match /catalog_items/{itemId} {
+      allow get: if isValidId(itemId) && isAuthorizedOwner() && (resource == null || isAdmin());
+      allow list: if isAuthorizedOwner() && (existing().isActive == true || isAdmin());
+      allow create: if isValidId(itemId) && isAuthorizedOwner() && isValidCatalogItem(incoming()) && incoming().id == itemId && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(itemId) && isAuthorizedOwner() && isValidCatalogItem(incoming()) && incoming().id == existing().id && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
+      allow delete: if isValidId(itemId) && isAuthorizedOwner();
+    }
+
+    // Generation History (Single-owner only)
+    match /generation_history/{entryId} {
+      allow get: if isValidId(entryId) && isAuthorizedOwner() && (resource == null || existing().userId == request.auth.uid);
+      allow list: if isAuthorizedOwner() && existing().userId == request.auth.uid;
+      allow create: if isAuthorizedOwner()
+        && isValidId(entryId)
+        && isValidGenerationHistory(incoming())
+        && incoming().id == entryId
+        && incoming().userId == request.auth.uid
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/projects/$(incoming().projectId))
+        && get(/databases/$(database)/documents/projects/$(incoming().projectId)).data.ownerId == request.auth.uid;
+      allow update: if false;
+      allow delete: if isValidId(entryId) && isAuthorizedOwner() && (resource == null || existing().userId == request.auth.uid);
+    }
+
+    // Activity Logs (Single-owner only)
+    match /activity_logs/{logId} {
+      allow get: if isValidId(logId) && isAuthorizedOwner() && (resource == null || existing().userId == request.auth.uid);
+      allow list: if isAuthorizedOwner() && existing().userId == request.auth.uid;
+      allow create: if isAuthorizedOwner()
+        && isValidId(logId)
+        && isValidActivityLog(incoming())
+        && incoming().id == logId
+        && incoming().userId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(logId) && isAuthorizedOwner();
+    }
+
+    // Global Studio Settings (Single-owner only)
+    match /studio_settings/{settingId} {
+      allow get: if isValidId(settingId) && isAuthorizedOwner() && (resource == null || isAdmin());
+      allow list: if isAuthorizedOwner() && (existing().scope == 'public' || isAdmin());
+      allow create: if isValidId(settingId) && isAuthorizedOwner() && isValidStudioSettings(incoming()) && incoming().id == settingId && incoming().updatedAt == request.time;
+      allow update: if isValidId(settingId) && isAuthorizedOwner() && isValidStudioSettings(incoming()) && incoming().id == existing().id && incoming().updatedAt == request.time;
+      allow delete: if isValidId(settingId) && isAuthorizedOwner();
+    }
+
+    // Encrypted Integration Vault Envelopes (Single-owner only, server-sealed AES-256-GCM)
+    match /integration_vault/{entryId} {
+      allow get: if isValidId(entryId) && isAuthorizedOwner() && (resource == null || existing().ownerUid == request.auth.uid);
+      allow list: if isAuthorizedOwner() && existing().ownerUid == request.auth.uid;
+      allow create: if isAuthorizedOwner()
+        && isValidId(entryId)
+        && isValidVaultEnvelope(incoming())
+        && incoming().id == entryId
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAuthorizedOwner()
+        && isValidId(entryId)
+        && isValidVaultEnvelope(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().projectId == existing().projectId
+        && incoming().serviceId == existing().serviceId
+        && incoming().fieldKey == existing().fieldKey
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && existing().ownerUid == request.auth.uid
+        && incoming().diff(existing()).affectedKeys().hasOnly(['algorithm', 'keyDerivation', 'iv', 'tag', 'ciphertext', 'maskedPreview', 'updatedAt']);
+      allow delete: if isValidId(entryId) && isAuthorizedOwner() && (resource == null || existing().ownerUid == request.auth.uid);
+    }
+
+    // AI Project Auditor & Repair Records (Single-owner private audits & repair history)
+    match /project_audits/{auditId} {
+      allow get: if isValidId(auditId) && isAuthorizedOwner() && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isAuthorizedOwner() && existing().ownerId == request.auth.uid;
+      allow create: if isAuthorizedOwner()
+        && isValidId(auditId)
+        && isValidProjectAuditRecord(incoming())
+        && incoming().id == auditId
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAuthorizedOwner()
+        && isValidId(auditId)
+        && isValidProjectAuditRecord(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && existing().ownerId == request.auth.uid
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'linkedProjectId', 'title', 'sourceMode', 'sourceLabel', 'sourceMeta',
+          'expectations', 'latestReport', 'appliedPatchesHistory', 'lastVerification',
+          'versions', 'updatedAt'
+        ]);
+      allow delete: if isAuthorizedOwner() && isValidId(auditId) && (resource == null || existing().ownerId == request.auth.uid);
+    }
+  }
+}

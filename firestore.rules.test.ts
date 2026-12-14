@@ -1,0 +1,112 @@
+/**
+ * Suite de vérification des règles de sécurité Firestore (Dirty Dozen).
+ * Destinée à être exécutée avec @firebase/rules-unit-testing contre l'émulateur Firestore.
+ */
+
+export const DIRTY_DOZEN_PAYLOADS = [
+  {
+    id: 'DD-01',
+    name: 'Privilege escalation on user creation',
+    collection: 'users/attacker',
+    operation: 'create',
+    payload: {
+      uid: 'attacker',
+      displayName: 'Attacker',
+      email: 'attacker@example.com',
+      role: 'admin',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-02',
+    name: 'Privilege escalation on user update',
+    collection: 'users/user1',
+    operation: 'update',
+    payload: { role: 'admin' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-03',
+    name: 'Cross-user PII read',
+    collection: 'users/victim',
+    operation: 'get',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-04',
+    name: 'Unverified email admin spoof',
+    auth: { uid: 'spoof', email: 'gabaski484@gmail.com', email_verified: false },
+    collection: 'catalog_items/item1',
+    operation: 'create',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-05',
+    name: 'Shadow field injection on project update',
+    collection: 'projects/proj1',
+    operation: 'update',
+    payload: { name: 'Valid Name', shadowFlag: true },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-06',
+    name: 'OwnerId reassignment on project update',
+    collection: 'projects/proj1',
+    operation: 'update',
+    payload: { ownerId: 'otherUser' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-07',
+    name: 'Unscoped list query on projects',
+    collection: 'projects',
+    operation: 'list',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-08',
+    name: 'Invalid document ID poisoning',
+    collection: 'projects/invalid..id..with..dots',
+    operation: 'create',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-09',
+    name: 'Client-forged createdAt timestamp',
+    collection: 'projects/proj2',
+    operation: 'create',
+    payload: { createdAt: '2020-01-01T00:00:00Z' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-10',
+    name: 'Orphaned or foreign projectId in generation_history',
+    collection: 'generation_history/gen1',
+    operation: 'create',
+    payload: { projectId: 'foreign_project_id' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-11',
+    name: 'Unauthorized catalog write by non-admin',
+    collection: 'catalog_items/item1',
+    operation: 'create',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-12',
+    name: 'Type poisoning on promptsCount',
+    collection: 'projects/proj1',
+    operation: 'update',
+    payload: { promptsCount: '999999' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-13',
+    name: 'Unauthorized write or project reassignment on integration_vault',
+    collection: 'integration_vault/env1',
+    operation: 'update',
+    payload: { projectId: 'otherProject', plaintextSecret: 'leak' },
+    expected: 'PERMISSION_DENIED',
+  },
+] as const;

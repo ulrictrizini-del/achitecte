@@ -1,0 +1,33 @@
+services:
+  - type: web
+    name: ai-project-architect-studio
+    runtime: node
+    plan: free
+    buildCommand: npm install --include=dev --legacy-peer-deps && npm run build
+    startCommand: NODE_ENV=production npm start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      # --- A. Variables publiques frontend (aucun secret avec VITE_) ---
+      - key: VITE_OWNER_EMAIL
+        value: gabaski484@gmail.com
+
+      # --- B. Variables serveur non sensibles ---
+      - key: OWNER_EMAIL
+        value: gabaski484@gmail.com
+      - key: NODE_ENV
+        value: production
+
+      # --- C. Secrets serveur obligatoires pour le moteur IA principal ---
+      - key: GEMINI_API_KEY
+        sync: false
+
+      # --- D. Secrets serveur facultatifs à ajouter dans Render > Environment ---
+      # - INTEGRATION_VAULT_KEY : obligatoire uniquement pour activer le coffre
+      #   persistant chiffré AES-256-GCM dans Firestore (min. 16 caractères, ex: openssl rand -hex 32).
+      #   Si absent, l'application reste fonctionnelle et le stockage persistant des secrets est désactivé.
+      #   Compatible Render Free (aucun disque persistant payant requis).
+      # - OPENROUTER_API_KEY : facultative (fournisseur secondaire OpenRouter)
+      # - GROQ_API_KEY       : facultative (fournisseur secondaire Groq)
+      # - OPENAI_API_KEY     : facultative (fournisseur secondaire OpenAI / Compatible)
+      # - APP_URL            : facultative (URL publique https://votre-app.onrender.com)

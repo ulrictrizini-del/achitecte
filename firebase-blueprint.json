@@ -1,0 +1,200 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Profil utilisateur et rôle d'accès au studio.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "role": { "type": "string", "enum": ["user", "architect", "admin"] },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "email", "role", "createdAt", "updatedAt"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Registre d'autorisation administrateur vérifié côté serveur.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "grantedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "grantedBy", "createdAt"]
+    },
+    "ProjectRecord": {
+      "title": "ProjectRecord",
+      "description": "Dossier complet de cadrage, architecture, prompts et stratégie marketing d'un projet.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "brandName": { "type": "string", "maxLength": 200 },
+        "status": { "type": "string", "enum": ["preparation", "cadre", "prompt_genere", "finalise", "archive"] },
+        "ambitionLevel": { "type": "string", "enum": ["simple", "professionnel", "avance", "entreprise"] },
+        "sector": { "type": "string", "maxLength": 160 },
+        "targetAI": { "type": "string", "maxLength": 80 },
+        "projectTypes": { "type": "array" },
+        "promptsCount": { "type": "integer" },
+        "framingData": { "type": "object" },
+        "outputs": { "type": "object", "description": "Livrables générés, rapports qualité et métadonnées compactes builderHub (sans code source complet)." },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "name", "status", "ambitionLevel", "targetAI", "projectTypes", "promptsCount", "framingData", "outputs", "createdAt", "updatedAt"]
+    },
+    "CatalogItem": {
+      "title": "CatalogItem",
+      "description": "Élément extensible des bibliothèques du studio (type de site, outil, fonctionnalité, architecture, modèle).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "kind": { "type": "string", "enum": ["project_type", "assemblage", "feature", "tool", "architecture", "technology", "ai_provider", "builder_platform", "prompt_template", "generation_rule", "design_style", "guide_template", "marketing_template", "budget_template"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "category": { "type": "string", "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "isActive": { "type": "boolean" },
+        "sortOrder": { "type": "integer" },
+        "metadata": { "type": "object" },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "kind", "title", "category", "isActive", "sortOrder", "metadata", "updatedBy", "createdAt", "updatedAt"]
+    },
+    "GenerationHistory": {
+      "title": "GenerationHistory",
+      "description": "Journal des générations IA effectuées par projet.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "generationType": { "type": "string", "enum": ["workflow_analysis", "architecture", "recommendations", "prompt", "existing_analysis", "update_prompt", "guide", "marketing", "dossier", "project_audit"] },
+        "targetAI": { "type": "string", "maxLength": 80 },
+        "summary": { "type": "string", "maxLength": 1000 },
+        "mode": { "type": "string", "enum": ["gemini_ai", "offline_engine"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "projectId", "generationType", "targetAI", "summary", "mode", "createdAt"]
+    },
+    "ActivityLog": {
+      "title": "ActivityLog",
+      "description": "Journal d'activité utilisateur et d'administration du studio.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "action": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "entityType": { "type": "string", "maxLength": 60 },
+        "entityId": { "type": "string", "maxLength": 128 },
+        "details": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "action", "entityType", "entityId", "details", "createdAt"]
+    },
+    "StudioSettings": {
+      "title": "StudioSettings",
+      "description": "Paramètres globaux du studio administrés.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "scope": { "type": "string", "enum": ["public", "admin"] },
+        "defaultAIModel": { "type": "string", "maxLength": 80 },
+        "defaultTargetBuilder": { "type": "string", "maxLength": 80 },
+        "offlineSyncEnabled": { "type": "boolean" },
+        "allowCustomCatalog": { "type": "boolean" },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "scope", "defaultAIModel", "defaultTargetBuilder", "offlineSyncEnabled", "allowCustomCatalog", "updatedBy", "updatedAt"]
+    },
+    "VaultEnvelope": {
+      "title": "VaultEnvelope",
+      "description": "Enveloppe chiffrée côté serveur AES-256-GCM pour un secret d'intégration (aucun secret en clair ni clé maître en base).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "serviceId": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "fieldKey": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "algorithm": { "type": "string", "enum": ["aes-256-gcm"] },
+        "keyDerivation": { "type": "string", "enum": ["scrypt-v1"] },
+        "iv": { "type": "string", "minLength": 12, "maxLength": 64 },
+        "tag": { "type": "string", "minLength": 16, "maxLength": 64 },
+        "ciphertext": { "type": "string", "minLength": 1, "maxLength": 32000 },
+        "maskedPreview": { "type": "string", "maxLength": 32 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "projectId", "serviceId", "fieldKey", "algorithm", "keyDerivation", "iv", "tag", "ciphertext", "maskedPreview", "createdAt", "updatedAt"]
+    },
+    "ProjectAuditRecord": {
+      "title": "ProjectAuditRecord",
+      "description": "Rapport d'audit technique, alignement avec les attentes, plan de réparation, correctifs appliqués et historique des versions (sans secrets ni fichiers binaires bruts).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "linkedProjectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "sourceMode": { "type": "string", "enum": ["zip", "github", "url"] },
+        "sourceLabel": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "sourceMeta": { "type": "object" },
+        "expectations": { "type": "object" },
+        "latestReport": { "type": "object" },
+        "appliedPatchesHistory": { "type": "array" },
+        "lastVerification": { "type": "object" },
+        "versions": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "linkedProjectId", "title", "sourceMode", "sourceLabel", "sourceMeta", "expectations", "appliedPatchesHistory", "versions", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Profils utilisateurs isolés par propriétaire et administrateurs."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Liste des administrateurs autorisés."
+    },
+    "/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/ProjectRecord" },
+      "description": "Projets de cadrage appartenant à chaque utilisateur."
+    },
+    "/catalog_items/{itemId}": {
+      "schema": { "$ref": "#/entities/CatalogItem" },
+      "description": "Bibliothèques extensibles du studio administrées."
+    },
+    "/generation_history/{entryId}": {
+      "schema": { "$ref": "#/entities/GenerationHistory" },
+      "description": "Historique des générations IA et locales par utilisateur."
+    },
+    "/activity_logs/{logId}": {
+      "schema": { "$ref": "#/entities/ActivityLog" },
+      "description": "Journaux d'activité du studio."
+    },
+    "/studio_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/StudioSettings" },
+      "description": "Paramètres généraux du studio."
+    },
+    "/integration_vault/{entryId}": {
+      "schema": { "$ref": "#/entities/VaultEnvelope" },
+      "description": "Enveloppes chiffrées AES-256-GCM des secrets du Centre d'Intégration, isolées par propriétaire."
+    },
+    "/project_audits/{auditId}": {
+      "schema": { "$ref": "#/entities/ProjectAuditRecord" },
+      "description": "Audits techniques, diagnostics, plans de réparation et historiques de versions de AI Project Auditor & Repair, isolés par propriétaire."
+    }
+  }
+}
