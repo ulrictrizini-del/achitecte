@@ -10,6 +10,7 @@ import { type DecodedIdToken, getAuth } from 'firebase-admin/auth';
 import { ThinkingLevel, Type } from '@google/genai';
 import { aiRegistry } from './src/server/aiProvider.ts';
 import {
+  discoverAvailableGeminiModels,
   executeProviderConnectionTest,
   isValidConfiguredSecret,
 } from './src/server/aiProviderTester.ts';
@@ -24,6 +25,7 @@ import {
   VaultStorageError,
 } from './src/server/integrationVault.ts';
 import { registerAuditorRoutes } from './src/server/projectAuditorServer.ts';
+import { registerPaymentRoutes } from './src/server/paymentEngine.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -344,6 +346,17 @@ async function createServer() {
     });
   });
 
+  // Découverte réelle des modèles Gemini disponibles pour la clé configurée + compatibilité Interactions API
+  app.get('/api/ai/models', requireOwnerAuth, async (_req: Request, res: Response) => {
+    const geminiDiscovery = await discoverAvailableGeminiModels();
+    res.json({
+      ok: true,
+      providers: aiRegistry.listSummaries(),
+      gemini: geminiDiscovery,
+      checkedAt: new Date().toISOString(),
+    });
+  });
+
   // 1. Analyse et structuration du fonctionnement libre (Module 2 - Étape D)
   app.post('/api/ai/analyze-workflow', requireOwnerAuth, aiRateLimiter, async (req: Request, res: Response) => {
     const provider = aiRegistry.get(req.body?.providerId);
@@ -363,6 +376,8 @@ async function createServer() {
       }
 
       const aiRes = await provider.generate({
+        model: typeof req.body?.model === 'string' ? req.body.model : undefined,
+        useInteractionsApi: Boolean(req.body?.useInteractionsApi),
         contents: `Analyse ce projet numérique et transforme l'explication libre en processus métiers structurés.
 Identité du projet: ${JSON.stringify(projectIdentity ?? {})}
 Types de sites/logiciels: ${JSON.stringify(projectTypes ?? [])}
@@ -437,6 +452,7 @@ Réponds uniquement en JSON valide selon le schéma demandé, en français profe
     try {
       const { framingData, availableFeatures } = req.body ?? {};
       const aiRes = await provider.generate({
+        model: typeof req.body?.model === 'string' ? req.body.model : undefined,
         contents: `En fonction du cadrage suivant, suggère 5 à 8 fonctionnalités complémentaires pertinentes parmi les fonctionnalités disponibles ou sous forme de modules personnalisés.
 Projet: ${JSON.stringify(framingData?.identity ?? {})}
 Besoins techniques & volume: ${JSON.stringify(framingData?.technicalNeeds ?? {})}
@@ -491,6 +507,7 @@ Catalogue disponible (IDs et noms): ${JSON.stringify((availableFeatures ?? []).s
       const isFreePref = ['gratuit_uniquement', 'moins_cher_possible', 'open_source_uniquement'].includes(pref) || maxMonthly === 0;
 
       const aiRes = await provider.generate({
+        model: typeof req.body?.model === 'string' ? req.body.model : undefined,
         contents: `Conçois l'architecture logicielle et les 3 propositions technologiques (economique, equilibree, professionnelle) pour ce projet.
 CRITÈRES D'ANALYSE OBLIGATOIRES :
 - Type et catégorie du projet, fonctionnalités demandées.
@@ -694,10 +711,12 @@ Outils disponibles (résumé): ${JSON.stringify((catalogTools ?? []).slice(0, 90
     }
 
     try {
-      const { framingData, architecture, chosenStack, targetAI, adminRulesAndTemplates } = req.body ?? {};
+      const { framingData, architecture, chosenStack, paymentArchitecture, targetAI, adminRulesAndTemplates } = req.body ?? {};
       const target = sanitizeText(targetAI || 'Google AI Studio', 80);
 
       const aiRes = await provider.generate({
+        model: typeof req.body?.model === 'string' ? req.body.model : undefined,
+        useInteractionsApi: Boolean(req.body?.useInteractionsApi),
         contents: `Génère UN PROMPT D'INGÉNIERIE LOGICIELLE UNIQUE (Générateur A — Nouveau projet), extrêmement détaillé, structuré et directement exploitable dans l'IA de développement cible : ${target}.
 
 Le prompt doit obligatoirement suivre ces 23 sections adaptatives en Markdown (adapter la profondeur technique au type réel du projet — pour un site vitrine léger, indiquer explicitement « Non requis » sur les sections superflues comme l'authentification publique ou le back-office multi-rôles ; pour un SaaS, e-commerce, CRM, ERP, LMS ou application métier, détailler précisément tables, relations, RBAC serveur et webhooks) :
@@ -731,20 +750,23 @@ EXIGENCES CRITIQUES À RESPECTER :
 - Vérification des permissions/rôles côté serveur ; aucune clé API secrète dans le code navigateur ; documenter les variables dans \`.env.example\`.
 - Signaler explicitement si un service choisi implique un essai temporaire ou une carte bancaire requise ; respecter strictement la préférence budgétaire (gratuit/open source si demandée).
 - N'utiliser aucun modèle IA obsolète (ex. jamais gemini-1.5-* ou gemini-2.0-* ni gpt-3.5). Utiliser les modèles actuels via le SDK officiel côté serveur.
+- Si l'architecture de paiement universelle est activée dans le cadrage, intégrer le moteur modulaire indépendant (adaptateurs PayPal / Virement / Crypto / Carte acquéreuse sans imposer Stripe ou Mollie, cycle de vie serveur normalisé, vérification blockchain/serveur, idempotence webhooks, zéro stockage PAN/CVV, distinction stricte entre architecture générée et compte marchand activé).
 - Adapter les directives à la plateforme cible (${target}).
 ${adminRulesAndTemplates && adminRulesAndTemplates.length > 0 ? `\nRÈGLES ET MODÈLES ADMIN À RESPECTER :\n${JSON.stringify(adminRulesAndTemplates)}` : ''}
 
 DONNÉES DU PROJET :
 Cadrage complet : ${JSON.stringify(framingData ?? {})}
 Architecture retenue : ${JSON.stringify(architecture ?? {})}
-Stack retenue : ${JSON.stringify(chosenStack ?? {})}`,
+Stack retenue : ${JSON.stringify(chosenStack ?? {})}
+Architecture Paiement Universelle (sans secrets) : ${JSON.stringify(paymentArchitecture ?? null)}`,
         systemInstruction:
-          "Tu es un directeur technique (CTO) expert en ingénierie de prompts pour plateformes de génération logicielle (Google AI Studio, Bolt.new, Lovable, Replit, v0). Rédige un cahier d'instructions complet en Markdown clair, précis, proportionné et immédiatement exécutable en 23 sections.",
+          "Tu es un directeur technique (CTO) expert en ingénierie de prompts pour plateformes de génération logicielle (Google AI Studio, Bolt.diy, Bolt.new, Lovable, Replit, v0). Rédige un cahier d'instructions complet en Markdown clair, précis, proportionné et immédiatement exécutable en 23 sections.",
         thinkingLevel: ThinkingLevel.HIGH,
       });
 
       res.json({
         prompt: aiRes.text,
+        modelUsed: aiRes.modelUsed,
         mode: 'gemini_ai',
         generatedAt: new Date().toISOString(),
       });
@@ -775,6 +797,7 @@ Stack retenue : ${JSON.stringify(chosenStack ?? {})}`,
         : [];
 
       const aiRes = await provider.generate({
+        model: typeof req.body?.model === 'string' ? req.body.model : undefined,
         contents: `Effectue l'inventaire technique honnête, l'analyse de fusion intelligente et l'analyse comparative d'un PROJET EXISTANT avant la génération du prompt de mise à jour.
 
 RÈGLES D'HONNÊTETÉ ABSOLUES (INTERDICTION D'INVENTER) :
@@ -895,6 +918,7 @@ ARCHITECTURE CIBLE DU STUDIO : ${JSON.stringify(architecture ? { recommendedPatt
         : [];
 
       const aiRes = await provider.generate({
+        model: typeof req.body?.model === 'string' ? req.body.model : undefined,
         contents: `Génère UN PROMPT DE MISE À JOUR NON RÉGRESSIVE (Générateur B — Projet existant) directement exploitable dans l'IA cible : ${target}.
 Stratégie architecturale retenue : ${chosenStrategy}.
 
@@ -945,6 +969,7 @@ ARCHITECTURE CIBLE ÉVENTUELLE : ${JSON.stringify(architecture ? { recommendedPa
     try {
       const { framingData } = req.body ?? {};
       const aiRes = await provider.generate({
+        model: typeof req.body?.model === 'string' ? req.body.model : undefined,
         contents: `Génère une stratégie SEO, marketing digital et rentabilisation complète en 17 points adaptée à ce projet et à son budget publicitaire.
 RÈGLES IMPÉRATIVES:
 - Si le budget publicitaire mensuel est nul ou très limité, privilégie le SEO, le contenu organique, les partenariats et les canaux gratuits.
@@ -1275,14 +1300,18 @@ Données du projet: ${JSON.stringify({
   // Vérification temps réel des fournisseurs & modèles IA (fallback serveur sans stockage ni fuite de clé)
   app.post('/api/builder-hub/test-ai-provider', requireOwnerAuth, aiRateLimiter, async (req: Request, res: Response) => {
     const providerId = sanitizeText(req.body?.providerId, 60);
+    const model = sanitizeText(req.body?.model, 100).trim();
     const baseUrl = sanitizeText(req.body?.baseUrl, 300).trim();
     const suppliedKey = sanitizeText(req.body?.apiKey, 300).trim();
+    const runLiveProbe = req.body?.runLiveProbe === true;
 
     try {
       const result = await executeProviderConnectionTest({
         providerId,
+        model: model || undefined,
         baseUrl,
         suppliedKey,
+        runLiveProbe,
         validatePublicOutboundUrl,
       });
       res.json(result);
@@ -2197,6 +2226,14 @@ Données du projet: ${JSON.stringify({
     aiRateLimiter,
     validatePublicOutboundUrl,
     aiRegistry,
+  });
+
+  // ============================================================================
+  // UNIVERSAL PAYMENT ENGINE — ENDPOINTS SÉCURISÉS (SANDBOX & ÉLIGIBILITÉ)
+  // ============================================================================
+  registerPaymentRoutes(app, {
+    requireOwnerAuth,
+    aiRateLimiter,
   });
 
   // Toute route API inconnue retourne 404 JSON (jamais index.html)
