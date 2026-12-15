@@ -2,12 +2,35 @@ import crypto from 'node:crypto';
 import type { Express, NextFunction, Request, Response } from 'express';
 
 export type PaymentProviderKind =
+  | 'paygate_to'
+  | 'stripe'
+  | 'mollie'
   | 'paypal'
   | 'bank_transfer'
   | 'crypto'
+  | 'nowpayments_polygon'
+  | 'paymegate'
+  | 'oxapay'
+  | 'plisio'
+  | 'btcpay'
   | 'acquiring_card'
-  | 'stripe'
   | 'mobile_money';
+
+export const ALL_PAYMENT_PROVIDER_KINDS: PaymentProviderKind[] = [
+  'paygate_to',
+  'stripe',
+  'mollie',
+  'paypal',
+  'bank_transfer',
+  'crypto',
+  'nowpayments_polygon',
+  'paymegate',
+  'oxapay',
+  'plisio',
+  'btcpay',
+  'acquiring_card',
+  'mobile_money',
+];
 
 export type TransactionLifecycleStatus =
   | 'order_created'
@@ -42,7 +65,7 @@ export interface NormalizedPaymentOrder {
 export interface AcquiringSolutionComparison {
   id: string;
   name: string;
-  architectureType: 'direct_acquirer' | 'bank_gateway' | 'alternative_processor' | 'direct_tokenized_3ds';
+  architectureType: 'direct_acquirer' | 'bank_gateway' | 'alternative_processor' | 'crypto_gateway';
   supportedMerchantRegions: string[];
   supportedCurrencies: string[];
   cardSchemes: string[];
@@ -59,91 +82,6 @@ export interface AcquiringSolutionComparison {
 
 export const ACQUIRING_SOLUTIONS_MATRIX: AcquiringSolutionComparison[] = [
   {
-    id: 'direct_bank_acquirer',
-    name: 'Contrat direct Banque Acquéreuse (ex. Worldline / Monext / Elavon)',
-    architectureType: 'direct_acquirer',
-    supportedMerchantRegions: ['FR', 'EU', 'UK', 'CH', 'US', 'CA'],
-    supportedCurrencies: ['EUR', 'USD', 'GBP', 'CHF', 'CAD'],
-    cardSchemes: ['Visa', 'Mastercard', 'Cartes Bancaires (CB)'],
-    typicalFees: '0,4 % à 1,2 % + frais fixes acquéreur (selon volume et contrat VAD)',
-    fxFees: '0,5 % à 1,5 % selon contrat de change',
-    settlementDelay: 'J+1 à J+3 ouvrés directement sur IBAN professionnel',
-    rollingReserveRisk: '0 % à 10 % selon secteur et historique marchand',
-    kycKybRequirement: 'Contrat VAD / KYB complet (Kbis, statuts, bénéficiaires effectifs, conformité LCB-FT)',
-    pciDssScope: 'SAQ-A via page hébergée / iFrame tokenisée de la banque',
-    threeDSecure: '3-D Secure v2 (EMV 3DS) obligatoire en Europe (DSP2 / SCA)',
-    apiAndWebhooks: 'API REST + notifications serveur signées (IPN / Webhooks HMAC)',
-    notes: 'Solution la plus économique à volume élevé pour sociétés immatriculées éligibles au contrat VAD.',
-  },
-  {
-    id: 'adyen_acquiring',
-    name: 'Adyen (Passerelle + Acquéreur unifié)',
-    architectureType: 'bank_gateway',
-    supportedMerchantRegions: ['EU', 'UK', 'US', 'CA', 'AU', 'SG', 'JP'],
-    supportedCurrencies: ['EUR', 'USD', 'GBP', 'CHF', 'CAD', 'AUD', 'JPY'],
-    cardSchemes: ['Visa', 'Mastercard', 'Amex', 'CB', 'Bancontact'],
-    typicalFees: 'Interchange++ (~0,6 % + 0,11 € + frais réseau)',
-    fxFees: 'Configurable selon comptes multi-devises',
-    settlementDelay: 'J+2 à J+3 ouvrés',
-    rollingReserveRisk: 'Possible selon profil de risque (chargebacks)',
-    kycKybRequirement: 'KYB strict, seuil de volume souvent recommandé pour PME/Entreprise',
-    pciDssScope: 'SAQ-A (Drop-in / Web Components tokenisés)',
-    threeDSecure: '3DS2 natif géré côté serveur',
-    apiAndWebhooks: 'API Checkout + Webhooks HMAC-SHA256 obligatoires',
-    notes: 'Alternative robuste à Stripe/Mollie pour commerce international multi-devises.',
-  },
-  {
-    id: 'payplug_eu',
-    name: 'Payplug (Groupe BPCE — Europe)',
-    architectureType: 'bank_gateway',
-    supportedMerchantRegions: ['FR', 'BE', 'IT', 'ES', 'EU'],
-    supportedCurrencies: ['EUR'],
-    cardSchemes: ['Visa', 'Mastercard', 'CB'],
-    typicalFees: '1,2 % à 2,5 % + 0,25 € selon palier',
-    fxFees: 'EUR principal',
-    settlementDelay: 'J+1 à J+2 ouvrés',
-    rollingReserveRisk: 'Faible pour commerce standard ; possible si risque élevé',
-    kycKybRequirement: 'KYB société ou entrepreneur européen vérifié',
-    pciDssScope: 'SAQ-A (Page hébergée ou champs intégrés tokenisés)',
-    threeDSecure: '3DS2 intelligent conforme DSP2',
-    apiAndWebhooks: 'API REST + Webhooks IPN vérifiables',
-    notes: 'Alternative européenne directe orientée PME et e-commerce sans Stripe ni Mollie.',
-  },
-  {
-    id: 'paystack_flutterwave_africa',
-    name: 'Paystack / Flutterwave / DPO (Afrique & International)',
-    architectureType: 'alternative_processor',
-    supportedMerchantRegions: ['NG', 'GH', 'KE', 'ZA', 'CI', 'SN', 'CM'],
-    supportedCurrencies: ['NGN', 'GHS', 'KES', 'ZAR', 'XOF', 'XAF', 'USD', 'EUR'],
-    cardSchemes: ['Visa', 'Mastercard', 'Verve', 'Mobile Money'],
-    typicalFees: '1,5 % à 3,8 % (local vs international)',
-    fxFees: 'Variable selon devise de règlement',
-    settlementDelay: 'J+1 à J+5 ouvrés (selon pays et devise)',
-    rollingReserveRisk: 'Variable pour cartes internationales',
-    kycKybRequirement: 'KYB entreprise locale obligatoire + compte bancaire local',
-    pciDssScope: 'SAQ-A (Checkout hébergé / Inline tokenisé)',
-    threeDSecure: '3DS2 / OTP supporté selon banque émettrice',
-    apiAndWebhooks: 'API REST + Webhooks HMAC-SHA512 / Verif-Hash',
-    notes: 'Indispensable lorsque le commerçant est immatriculé en Afrique où Stripe/Mollie ne couvrent pas le pays.',
-  },
-  {
-    id: 'fedapay_uemoa',
-    name: 'FedaPay (Afrique de l’Ouest / Zone CFA — Mobile Money & Cartes)',
-    architectureType: 'alternative_processor',
-    supportedMerchantRegions: ['BJ', 'TG', 'CI', 'SN', 'NE', 'ML', 'BF', 'CM'],
-    supportedCurrencies: ['XOF', 'XAF', 'EUR', 'USD'],
-    cardSchemes: ['MTN MoMo', 'Moov Money', 'Orange Money', 'Wave', 'Visa', 'Mastercard'],
-    typicalFees: '1,8 % à 3,5 % selon opérateur Mobile Money ou carte',
-    fxFees: 'Règlement direct en FCFA (XOF/XAF)',
-    settlementDelay: 'J+1 à J+3 ouvrés vers compte bancaire ou mobile marchand',
-    rollingReserveRisk: 'Faible pour Mobile Money local',
-    kycKybRequirement: 'KYB entreprise / RCCM + pièce dirigeant',
-    pciDssScope: 'SAQ-A (Page Checkout hébergée FedaPay)',
-    threeDSecure: 'OTP opérateur Mobile Money / 3DS2 carte',
-    apiAndWebhooks: 'API REST + Webhook signé HMAC (x-fedapay-signature)',
-    notes: 'Référence UEMOA/CEMAC pour encaisser Mobile Money et cartes sans compte Stripe.',
-  },
-  {
     id: 'stripe_global',
     name: 'Stripe (Checkout / PaymentIntents — International)',
     architectureType: 'alternative_processor',
@@ -154,11 +92,181 @@ export const ACQUIRING_SOLUTIONS_MATRIX: AcquiringSolutionComparison[] = [
     fxFees: '1 % à 2 % selon conversion automatique',
     settlementDelay: 'J+2 à J+7 ouvrés',
     rollingReserveRisk: 'Possible sur nouveaux comptes ou secteurs à chargeback',
-    kycKybRequirement: 'KYC/KYB Stripe Connect/Direct obligatoire selon pays éligible',
+    kycKybRequirement: 'KYC/KYB Stripe obligatoire selon pays éligible',
     pciDssScope: 'SAQ-A via Stripe Checkout / Stripe Elements',
     threeDSecure: '3DS2 dynamique (Radar + SCA DSP2)',
     apiAndWebhooks: 'API REST + Webhooks HMAC-SHA256 (Stripe-Signature)',
-    notes: 'Optionnel dans l’architecture universelle lorsque le commerçant est immatriculé dans un pays couvert par Stripe.',
+    notes: 'Référence internationale dans les pays couverts par Stripe.',
+  },
+  {
+    id: 'mollie_eu',
+    name: 'Mollie (Europe — Cartes, SEPA, Bancontact, iDEAL)',
+    architectureType: 'bank_gateway',
+    supportedMerchantRegions: ['FR', 'BE', 'NL', 'DE', 'AT', 'CH', 'IT', 'ES', 'PT', 'UK', 'GB', 'EU'],
+    supportedCurrencies: ['EUR', 'GBP', 'CHF', 'USD'],
+    cardSchemes: ['Visa', 'Mastercard', 'CB', 'Bancontact', 'iDEAL', 'SEPA', 'Klarna'],
+    typicalFees: '1,8 % + 0,25 € (cartes EEE standard) — sans abonnement mensuel fixe',
+    fxFees: 'Variable selon devise de règlement',
+    settlementDelay: 'J+1 à J+3 ouvrés',
+    rollingReserveRisk: 'Faible à modéré selon activité',
+    kycKybRequirement: 'KYB entreprise / entrepreneur enregistré en Europe / UK',
+    pciDssScope: 'SAQ-A via Mollie Checkout / Mollie Components',
+    threeDSecure: '3DS2 natif conforme DSP2',
+    apiAndWebhooks: 'API REST + Webhook ID -> relecture serveur GET /v2/payments/{id}',
+    notes: 'Très forte adoption en Europe continentale (FR, BE, NL, DE) avec paiements locaux.',
+  },
+  {
+    id: 'paypal_commerce',
+    name: 'PayPal Business (Orders v2)',
+    architectureType: 'alternative_processor',
+    supportedMerchantRegions: ['FR', 'BE', 'CH', 'CA', 'US', 'UK', 'GB', 'DE', 'ES', 'IT', 'NL', 'MA', 'SN', 'ZA', 'AE', 'SG', 'AU'],
+    supportedCurrencies: ['EUR', 'USD', 'GBP', 'CAD', 'CHF', 'AUD'],
+    cardSchemes: ['Portefeuille PayPal', 'PayPal Pay in 4', 'Visa/Mastercard (selon pays)'],
+    typicalFees: '2,9 % à 3,4 % + frais fixes selon zone',
+    fxFees: '3 % à 4 % si conversion PayPal',
+    settlementDelay: 'Instantané sur solde PayPal, J+1 à J+3 vers banque',
+    rollingReserveRisk: 'Possible si litiges élevés',
+    kycKybRequirement: 'Compte PayPal Business vérifié',
+    pciDssScope: 'SAQ-A via PayPal JS SDK / Orders v2',
+    threeDSecure: 'Géré par PayPal sur Advanced Card Payments',
+    apiAndWebhooks: 'Orders v2 REST + vérification cryptographique Webhook ID PayPal',
+    notes: 'Forte conversion en confiance acheteur ; attention aux restrictions de réception selon pays.',
+  },
+  {
+    id: 'paygate_to',
+    name: 'PayGate.to (Passerelle multi-fournisseurs vers USDC Polygon / Carte)',
+    architectureType: 'crypto_gateway',
+    supportedMerchantRegions: ['GLOBAL'],
+    supportedCurrencies: ['USD', 'EUR', 'GBP', 'CAD', 'USDC (Polygon)'],
+    cardSchemes: ['Fournisseurs on-ramp partenaires (MoonPay, Banxa, Wert, etc.)'],
+    typicalFees: 'Variable selon fournisseur on-ramp sélectionné',
+    fxFees: 'Conversion fiat -> USDC Polygon',
+    settlementDelay: 'Règlement quasi-instantané sur portefeuille Polygon marchand',
+    rollingReserveRisk: 'Réduit côté marchand après règlement on-chain (KYC côté client selon on-ramp)',
+    kycKybRequirement: 'Vérifier conformité et disponibilité par pays/fournisseur',
+    pciDssScope: 'Redirection complète vers hébergement fournisseur (zéro carte manipulée)',
+    threeDSecure: 'Géré par le partenaire on-ramp fiat',
+    apiAndWebhooks: 'Callback HTTP + adresse Polygon + vérification transaction on-chain',
+    notes: 'Toujours vérifier la confirmation callback ET l’encaissement USDC réel sur Polygon avant livraison.',
+  },
+  {
+    id: 'nowpayments_polygon',
+    name: 'NOWPayments (USDC Polygon & Multi-crypto)',
+    architectureType: 'crypto_gateway',
+    supportedMerchantRegions: ['GLOBAL'],
+    supportedCurrencies: ['USDC (MATIC/Polygon)', 'USDT', 'BTC', 'ETH', 'SOL'],
+    cardSchemes: ['Crypto direct + option fiat on-ramp partenaire'],
+    typicalFees: '0,5 % à 1 % + frais réseau (Polygon très faibles)',
+    fxFees: 'Option auto-conversion USDC',
+    settlementDelay: 'Minutes après confirmation Polygon',
+    rollingReserveRisk: 'Aucun',
+    kycKybRequirement: 'Inscription marchand + IPN Secret Key',
+    pciDssScope: 'Hors périmètre carte',
+    threeDSecure: 'Non applicable (crypto)',
+    apiAndWebhooks: 'API REST v1 + Webhook IPN signé HMAC-SHA512 (x-nowpayments-sig)',
+    notes: 'Idéal pour encaisser en USDC sur Polygon avec frais réseau minimes et IPN HMAC-SHA512.',
+  },
+  {
+    id: 'paymegate',
+    name: 'PayMeGate (Orchestration paiement & encaissements)',
+    architectureType: 'alternative_processor',
+    supportedMerchantRegions: ['EU', 'UK', 'US', 'GLOBAL'],
+    supportedCurrencies: ['EUR', 'USD', 'GBP', 'Crypto'],
+    cardSchemes: ['Selon connecteurs configurés sur compte PayMeGate'],
+    typicalFees: 'Selon contrat marchand PayMeGate',
+    fxFees: 'Selon devise de règlement',
+    settlementDelay: 'Selon canal sous-jacent',
+    rollingReserveRisk: 'Selon profil marchand',
+    kycKybRequirement: 'Compte marchand PayMeGate + clé API serveur',
+    pciDssScope: 'SAQ-A (Checkout hébergé / redirection)',
+    threeDSecure: 'Selon acquéreur connecté',
+    apiAndWebhooks: 'API REST + Webhook HMAC vérifié côté serveur',
+    notes: 'Adaptateur modulaire isolé : vérifier les clés et signatures côté serveur uniquement.',
+  },
+  {
+    id: 'oxapay',
+    name: 'OxaPay (Passerelle Crypto & Paiements Marchands)',
+    architectureType: 'crypto_gateway',
+    supportedMerchantRegions: ['GLOBAL'],
+    supportedCurrencies: ['USDT', 'USDC', 'BTC', 'ETH', 'TRX', 'TON', 'MATIC'],
+    cardSchemes: ['Crypto Multi-chaînes'],
+    typicalFees: '~0,4 % à 1 % selon configuration',
+    fxFees: 'Conversion optionnelle interne',
+    settlementDelay: 'Après confirmations blockchain',
+    rollingReserveRisk: 'Aucun',
+    kycKybRequirement: 'Merchant API Key OxaPay',
+    pciDssScope: 'Hors périmètre carte',
+    threeDSecure: 'Non applicable (crypto)',
+    apiAndWebhooks: 'API /merchants/request + Webhook HMAC-SHA512 (HMAC header)',
+    notes: 'Vérifier systématiquement la signature HMAC-SHA512 avec la Merchant Key avant confirmation.',
+  },
+  {
+    id: 'plisio',
+    name: 'Plisio (Passerelle Paiement Crypto Multi-devises)',
+    architectureType: 'crypto_gateway',
+    supportedMerchantRegions: ['GLOBAL'],
+    supportedCurrencies: ['BTC', 'ETH', 'USDT', 'USDC', 'LTC', 'TRX'],
+    cardSchemes: ['Crypto Multi-chaînes'],
+    typicalFees: '0,5 % (ou white-label selon plan)',
+    fxFees: 'Frais réseau selon blockchain choisie',
+    settlementDelay: 'Confirmation blockchain',
+    rollingReserveRisk: 'Aucun',
+    kycKybRequirement: 'Secret Key Plisio',
+    pciDssScope: 'Hors périmètre carte',
+    threeDSecure: 'Non applicable',
+    apiAndWebhooks: 'API /api/v1/invoices/new + vérification HMAC-SHA1 verify_hash callback',
+    notes: 'Toujours vérifier verify_hash côté serveur et contrôler le montant exact reçu.',
+  },
+  {
+    id: 'btcpay_server',
+    name: 'BTCPay Server (Auto-hébergé Open Source 0 % commission)',
+    architectureType: 'crypto_gateway',
+    supportedMerchantRegions: ['GLOBAL'],
+    supportedCurrencies: ['BTC', 'Lightning Network', 'Altcoins via plugins'],
+    cardSchemes: ['Bitcoin On-chain & Lightning'],
+    typicalFees: '0 % frais passerelle (uniquement frais réseau mineurs)',
+    fxFees: 'Aucun',
+    settlementDelay: 'Instantané (Lightning) ou 1-3 blocs (On-chain)',
+    rollingReserveRisk: 'Aucun (self-custody totale)',
+    kycKybRequirement: 'Aucun tiers KYC ; auto-hébergement serveur requis',
+    pciDssScope: 'Hors périmètre carte',
+    threeDSecure: 'Non applicable',
+    apiAndWebhooks: 'Greenfield API + Webhook HMAC-SHA256 (BTCPay-Sig)',
+    notes: 'Solution souveraine sans intermédiaire financier ; idéal pour autonomie complète.',
+  },
+  {
+    id: 'direct_bank_acquirer',
+    name: 'Contrat direct Banque Acquéreuse / Payplug / Adyen',
+    architectureType: 'direct_acquirer',
+    supportedMerchantRegions: ['FR', 'EU', 'UK', 'CH', 'US', 'CA'],
+    supportedCurrencies: ['EUR', 'USD', 'GBP', 'CHF', 'CAD'],
+    cardSchemes: ['Visa', 'Mastercard', 'Cartes Bancaires (CB)'],
+    typicalFees: '0,4 % à 1,5 % + frais fixes',
+    fxFees: '0,5 % à 1,5 %',
+    settlementDelay: 'J+1 à J+3 ouvrés',
+    rollingReserveRisk: '0 % à 10 % selon secteur',
+    kycKybRequirement: 'Contrat VAD / KYB complet',
+    pciDssScope: 'SAQ-A via page hébergée / iFrame tokenisée',
+    threeDSecure: '3-D Secure v2 obligatoire (DSP2 / SCA)',
+    apiAndWebhooks: 'API REST + Webhooks HMAC',
+    notes: 'Solution directe banque sans dépendance à un agrégateur unique.',
+  },
+  {
+    id: 'fedapay_paystack_africa',
+    name: 'FedaPay / Paystack / Flutterwave (Afrique & Mobile Money)',
+    architectureType: 'alternative_processor',
+    supportedMerchantRegions: ['BJ', 'TG', 'CI', 'SN', 'NE', 'ML', 'BF', 'CM', 'NG', 'GH', 'KE', 'ZA'],
+    supportedCurrencies: ['XOF', 'XAF', 'NGN', 'GHS', 'KES', 'ZAR', 'USD', 'EUR'],
+    cardSchemes: ['MTN MoMo', 'Moov Money', 'Orange Money', 'Wave', 'Visa', 'Mastercard'],
+    typicalFees: '1,5 % à 3,8 %',
+    fxFees: 'Variable selon devise',
+    settlementDelay: 'J+1 à J+3 ouvrés',
+    rollingReserveRisk: 'Faible pour Mobile Money local',
+    kycKybRequirement: 'KYB entreprise locale / RCCM',
+    pciDssScope: 'SAQ-A (Page Checkout hébergée)',
+    threeDSecure: 'OTP opérateur / 3DS2 carte',
+    apiAndWebhooks: 'API REST + Webhook HMAC (x-fedapay-signature / x-paystack-signature)',
+    notes: 'Indispensable en Afrique (UEMOA/CEMAC/Afrique de l’Ouest & Est).',
   },
 ];
 
@@ -169,6 +277,14 @@ const PAYPAL_SUPPORTED_COUNTRIES = new Set([
 
 const PAYPAL_ADVANCED_CARD_COUNTRIES = new Set([
   'FR', 'BE', 'DE', 'ES', 'IT', 'NL', 'UK', 'GB', 'US', 'CA', 'AU', 'JP',
+]);
+
+const STRIPE_COUNTRIES = new Set([
+  'FR', 'BE', 'DE', 'ES', 'IT', 'NL', 'UK', 'GB', 'CH', 'US', 'CA', 'AU', 'SG', 'JP', 'PT', 'AT', 'IE', 'LU',
+]);
+
+const MOLLIE_COUNTRIES = new Set([
+  'FR', 'BE', 'NL', 'DE', 'AT', 'CH', 'IT', 'ES', 'PT', 'UK', 'GB', 'LU', 'PL', 'SE', 'DK', 'NO', 'FI',
 ]);
 
 export function evaluatePaymentEligibility(params: {
@@ -182,82 +298,106 @@ export function evaluatePaymentEligibility(params: {
   const warnings: string[] = [];
   const recommendations: string[] = [];
 
-  if (params.selectedAdapters.includes('paypal')) {
-    if (!PAYPAL_SUPPORTED_COUNTRIES.has(country)) {
+  if (params.selectedAdapters.includes('stripe')) {
+    if (!STRIPE_COUNTRIES.has(country)) {
       warnings.push(
-        `PayPal Business n'est pas garanti ou peut être restreint en réception pour le pays « ${country} ». Vérifiez la liste officielle des pays PayPal Commerce avant déploiement.`
+        `Stripe Direct n'est pas disponible pour une immatriculation dans le pays « ${country} ». Utilisez PayGate.to, NOWPayments, FedaPay/Paystack ou une banque acquéreuse locale.`
       );
+    } else {
       recommendations.push(
-        'En cas d’indisponibilité de réception PayPal dans ce pays, privilégiez Virement bancaire (SWIFT) + passerelle régionale ou Crypto directe.'
-      );
-    } else if (!PAYPAL_ADVANCED_CARD_COUNTRIES.has(country)) {
-      warnings.push(
-        `Pour le pays « ${country} », les paiements par carte sans compte PayPal (Advanced Credit & Debit Card Payments) peuvent être indisponibles ; seul le portefeuille PayPal standard est garanti.`
+        `Stripe est éligible pour « ${country} » : vérifiez obligatoirement l’en-tête Stripe-Signature avec STRIPE_WEBHOOK_SECRET sur le flux brut.`
       );
     }
   }
 
-  if (params.selectedAdapters.includes('acquiring_card')) {
-    const matchingSolutions = ACQUIRING_SOLUTIONS_MATRIX.filter(
-      (s) => s.supportedMerchantRegions.includes(country) || (country === 'GB' && s.supportedMerchantRegions.includes('UK'))
-    );
-    if (matchingSolutions.length === 0) {
+  if (params.selectedAdapters.includes('mollie')) {
+    if (!MOLLIE_COUNTRIES.has(country)) {
       warnings.push(
-        `Aucune passerelle carte de la matrice standard n’est pré-validée pour « ${country} ». Vérifiez un contrat VAD auprès d’une banque acquéreuse locale ou DPO/Paystack/Flutterwave selon la zone.`
+        `Mollie est principalement réservé aux entités immatriculées dans l’EEE, au Royaume-Uni ou en Suisse (« ${country} » non pré-validé).`
       );
     } else {
       recommendations.push(
-        `Solutions carte éligibles identifiées pour « ${country} » : ${matchingSolutions.map((m) => m.name).join(' ; ')}.`
+        `Mollie est éligible pour « ${country} » : lors d’un webhook Mollie (POST id=tr_xxx), rappelez systématiquement GET /v2/payments/{id} côté serveur pour confirmer le statut payé.`
       );
     }
+  }
+
+  if (params.selectedAdapters.includes('paypal')) {
+    if (!PAYPAL_SUPPORTED_COUNTRIES.has(country)) {
+      warnings.push(
+        `PayPal Business n'est pas garanti ou peut être restreint en réception pour le pays « ${country} ». Vérifiez la liste officielle des pays PayPal Commerce.`
+      );
+    } else if (!PAYPAL_ADVANCED_CARD_COUNTRIES.has(country)) {
+      warnings.push(
+        `Pour « ${country} », les champs carte avancés sans compte PayPal peuvent être indisponibles ; seul le portefeuille PayPal standard est garanti.`
+      );
+    }
+  }
+
+  if (params.selectedAdapters.includes('paygate_to')) {
     recommendations.push(
-      'Conformité obligatoire : KYB/KYC marchand, 3-D Secure v2, pages hébergées/tokenisation PCI DSS SAQ-A. Ne jamais stocker de numéro de carte ni CVV.'
+      'PayGate.to : vérifiez toujours le callback serveur ET le solde/hash USDC reçu sur Polygon avant de livrer la commande.'
+    );
+  }
+
+  if (params.selectedAdapters.includes('nowpayments_polygon')) {
+    recommendations.push(
+      'NOWPayments (USDC Polygon) : validez la signature HMAC-SHA512 (x-nowpayments-sig) avec NOWPAYMENTS_IPN_SECRET en triant les clés JSON.'
+    );
+  }
+
+  if (params.selectedAdapters.includes('paymegate')) {
+    recommendations.push(
+      'PayMeGate : isolez PAYMEGATE_API_KEY et PAYMEGATE_WEBHOOK_SECRET exclusivement côté serveur.'
+    );
+  }
+
+  if (params.selectedAdapters.includes('oxapay')) {
+    recommendations.push(
+      'OxaPay : vérifiez l’en-tête HMAC-SHA512 signé par votre OXAPAY_MERCHANT_KEY et contrôlez le statut « Paid » et le montant exact.'
+    );
+  }
+
+  if (params.selectedAdapters.includes('plisio')) {
+    recommendations.push(
+      'Plisio : vérifiez verify_hash (HMAC-SHA1) côté serveur avec PLISIO_SECRET_KEY avant toute confirmation.'
+    );
+  }
+
+  if (params.selectedAdapters.includes('btcpay')) {
+    recommendations.push(
+      'BTCPay Server : vérifiez l’en-tête BTCPay-Sig (sha256=...) sur le rawBody et attendez InvoiceSettled.'
     );
   }
 
   if (params.selectedAdapters.includes('bank_transfer')) {
     recommendations.push(
-      'Virement bancaire : utilisez une référence de commande unique, autorisez la validation manuelle admin et n’activez la confirmation automatique qu’avec un connecteur Open Banking / DSP2 vérifié.'
+      'Virement bancaire (SEPA/International) : générez une référence unique par commande, autorisez la validation manuelle admin ou un connecteur Open Banking vérifié.'
     );
   }
 
   if (params.selectedAdapters.includes('crypto')) {
     recommendations.push(
-      'Crypto : vérifiez toujours le hash de transaction on-chain côté serveur (confirmations min. + vérification réseau et adresse destinataire) ; ne validez jamais sur capture d’écran.'
+      'Crypto Direct : vérifiez le hash on-chain (confirmations, réseau et adresse destinataire exacts) côté serveur ; ne validez jamais sur une simple capture d’écran.'
     );
   }
 
-  if (params.selectedAdapters.includes('stripe')) {
-    const stripeSol = ACQUIRING_SOLUTIONS_MATRIX.find((s) => s.id === 'stripe_global');
-    const stripeSupported = Boolean(
-      stripeSol?.supportedMerchantRegions.includes(country) ||
-        (country === 'GB' && stripeSol?.supportedMerchantRegions.includes('UK'))
+  if (params.selectedAdapters.includes('acquiring_card')) {
+    const matching = ACQUIRING_SOLUTIONS_MATRIX.filter(
+      (s) => s.supportedMerchantRegions.includes(country) || (country === 'GB' && s.supportedMerchantRegions.includes('UK'))
     );
-    if (!stripeSupported) {
+    if (matching.length === 0) {
       warnings.push(
-        `Stripe Direct n'est pas disponible pour une immatriculation dans le pays « ${country} ». Utilisez Paystack, FedaPay, une banque acquéreuse locale ou PayPal/Crypto.`
-      );
-    } else {
-      recommendations.push(
-        `Stripe est éligible pour « ${country} » : vérifiez obligatoirement l’en-tête Stripe-Signature avec STRIPE_WEBHOOK_SECRET sur le flux brut (rawBody).`
+        `Aucune passerelle carte bancaire classique pré-validée pour « ${country} » : vérifiez une banque acquéreuse locale ou FedaPay/Paystack.`
       );
     }
+    recommendations.push('Conformité obligatoire : KYB/KYC marchand, 3DS2, tokenisation PCI DSS SAQ-A, zéro PAN/CVV.');
   }
 
   if (params.selectedAdapters.includes('mobile_money')) {
-    const momoSol = ACQUIRING_SOLUTIONS_MATRIX.filter((s) =>
-      s.cardSchemes.some((c) => c.toLowerCase().includes('mobile money') || c.toLowerCase().includes('momo'))
+    recommendations.push(
+      'Mobile Money (FedaPay/Paystack/Wave/MTN/Orange) : exigez une signature HMAC serveur (x-fedapay-signature / x-paystack-signature).'
     );
-    const matchingMomo = momoSol.filter((s) => s.supportedMerchantRegions.includes(country));
-    if (matchingMomo.length === 0) {
-      recommendations.push(
-        `Mobile Money : pour « ${country} », vérifiez la disponibilité régionale auprès de FedaPay, Paystack, Flutterwave ou d’un agrégateur opérateur local (MTN/Orange/Wave).`
-      );
-    } else {
-      recommendations.push(
-        `Passerelles Mobile Money éligibles pour « ${country} » : ${matchingMomo.map((m) => m.name).join(' ; ')}.`
-      );
-    }
   }
 
   return {
@@ -270,7 +410,11 @@ export function evaluatePaymentEligibility(params: {
     recommendations,
     paypalCardFieldsLikelyAvailable: PAYPAL_ADVANCED_CARD_COUNTRIES.has(country),
     matchingAcquirers: ACQUIRING_SOLUTIONS_MATRIX.filter(
-      (s) => s.supportedMerchantRegions.includes(country) || (country === 'GB' && s.supportedMerchantRegions.includes('UK'))
+      (s) =>
+        s.supportedMerchantRegions.includes('GLOBAL') ||
+        s.supportedMerchantRegions.includes(country) ||
+        (country === 'GB' && s.supportedMerchantRegions.includes('UK')) ||
+        (country === 'FR' && s.supportedMerchantRegions.includes('EU'))
     ),
   };
 }
@@ -280,37 +424,56 @@ export function generatePaymentWebhookBlueprint(selectedAdapters: PaymentProvide
   envExampleContent: string;
   webhookHandlerTs: string;
 } {
-  const active = selectedAdapters.length > 0 ? selectedAdapters : (['paypal', 'bank_transfer'] as PaymentProviderKind[]);
+  const active =
+    selectedAdapters.length > 0 ? selectedAdapters : (['stripe', 'paypal', 'bank_transfer'] as PaymentProviderKind[]);
   const envVars: string[] = ['PAYMENT_MODE=sandbox', 'PAYMENT_WEBHOOK_HMAC_SECRET='];
 
-  if (active.includes('paypal')) {
-    envVars.push('PAYPAL_CLIENT_ID=', 'PAYPAL_CLIENT_SECRET=', 'PAYPAL_WEBHOOK_ID=');
+  if (active.includes('paygate_to')) {
+    envVars.push('PAYGATE_TO_POLYGON_WALLET=', 'PAYGATE_TO_CALLBACK_SECRET=');
   }
   if (active.includes('stripe')) {
     envVars.push('STRIPE_SECRET_KEY=', 'STRIPE_WEBHOOK_SECRET=');
   }
-  if (active.includes('mobile_money')) {
-    envVars.push(
-      'FEDAPAY_SECRET_KEY=',
-      'FEDAPAY_WEBHOOK_SECRET=',
-      'PAYSTACK_SECRET_KEY='
-    );
+  if (active.includes('mollie')) {
+    envVars.push('MOLLIE_API_KEY=');
   }
-  if (active.includes('acquiring_card')) {
-    envVars.push('ACQUIRER_MERCHANT_ID=', 'ACQUIRER_API_KEY=', 'ACQUIRER_HMAC_SECRET=');
+  if (active.includes('paypal')) {
+    envVars.push('PAYPAL_CLIENT_ID=', 'PAYPAL_CLIENT_SECRET=', 'PAYPAL_WEBHOOK_ID=');
   }
   if (active.includes('bank_transfer')) {
     envVars.push('OPEN_BANKING_WEBHOOK_SECRET=');
   }
   if (active.includes('crypto')) {
-    envVars.push('BTCPAY_SERVER_URL=', 'BTCPAY_API_KEY=', 'BTCPAY_WEBHOOK_SECRET=', 'EVM_RPC_URL=');
+    envVars.push('CRYPTO_DIRECT_BTC_ADDRESS=', 'CRYPTO_DIRECT_EVM_ADDRESS=', 'EVM_RPC_URL=');
+  }
+  if (active.includes('nowpayments_polygon')) {
+    envVars.push('NOWPAYMENTS_API_KEY=', 'NOWPAYMENTS_IPN_SECRET=');
+  }
+  if (active.includes('paymegate')) {
+    envVars.push('PAYMEGATE_API_KEY=', 'PAYMEGATE_WEBHOOK_SECRET=');
+  }
+  if (active.includes('oxapay')) {
+    envVars.push('OXAPAY_MERCHANT_API_KEY=');
+  }
+  if (active.includes('plisio')) {
+    envVars.push('PLISIO_SECRET_KEY=');
+  }
+  if (active.includes('btcpay')) {
+    envVars.push('BTCPAY_SERVER_URL=', 'BTCPAY_STORE_ID=', 'BTCPAY_API_KEY=', 'BTCPAY_WEBHOOK_SECRET=');
+  }
+  if (active.includes('acquiring_card')) {
+    envVars.push('ACQUIRER_MERCHANT_ID=', 'ACQUIRER_API_KEY=', 'ACQUIRER_HMAC_SECRET=');
+  }
+  if (active.includes('mobile_money')) {
+    envVars.push('FEDAPAY_SECRET_KEY=', 'FEDAPAY_WEBHOOK_SECRET=', 'PAYSTACK_SECRET_KEY=');
   }
 
+  const uniqueEnvVars = Array.from(new Set(envVars));
   const envExampleContent =
     [
       '# Variables de paiement générées — Compléter uniquement côté serveur (.env)',
       '# Ne jamais exposer de secret avec VITE_ ou NEXT_PUBLIC_',
-      ...envVars,
+      ...uniqueEnvVars,
     ].join('\n') + '\n';
 
   const webhookHandlerTs = `import crypto from 'node:crypto';
@@ -318,10 +481,15 @@ import type { Request, Response } from 'express';
 
 const processedEvents = new Set<string>();
 
-export function verifyHmacTimingSafe(rawBody: Buffer | string, signature: string, secret: string): boolean {
+export function verifyHmacTimingSafe(
+  rawBody: Buffer | string,
+  signature: string,
+  secret: string,
+  algorithm: 'sha256' | 'sha512' | 'sha1' = 'sha256'
+): boolean {
   if (!secret || !signature) return false;
-  const expected = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
-  const provided = signature.replace(/^sha256=/i, '').trim();
+  const expected = crypto.createHmac(algorithm, secret).update(rawBody).digest('hex');
+  const provided = signature.replace(/^(sha256|sha512|sha1)=/i, '').trim();
   if (expected.length !== provided.length) return false;
   return crypto.timingSafeEqual(Buffer.from(expected, 'utf8'), Buffer.from(provided, 'utf8'));
 }
@@ -329,47 +497,71 @@ export function verifyHmacTimingSafe(rawBody: Buffer | string, signature: string
 export async function handleUniversalPaymentWebhook(req: Request, res: Response) {
   const provider = String(req.params.provider || '').toLowerCase();
   const rawBody = (req as Request & { rawBody?: Buffer }).rawBody || JSON.stringify(req.body ?? {});
+
+  // Cas spécial Mollie : le webhook envoie uniquement l'ID, confirmation obligatoire via API Mollie
+  if (provider === 'mollie') {
+    const paymentId = String(req.body?.id || '');
+    if (!paymentId || !process.env.MOLLIE_API_KEY) {
+      return res.status(400).json({ error: 'ID paiement Mollie ou MOLLIE_API_KEY manquant' });
+    }
+    const mollieResp = await fetch(\`https://api.mollie.com/v2/payments/\${encodeURIComponent(paymentId)}\`, {
+      headers: { Authorization: \`Bearer \${process.env.MOLLIE_API_KEY}\` },
+    });
+    if (!mollieResp.ok) return res.status(401).json({ error: 'Vérification Mollie échouée' });
+    const paymentData = (await mollieResp.json()) as { status?: string };
+    return res.json({ ok: true, provider, paymentId, status: paymentData.status });
+  }
+
   const sigHeader = String(
     req.headers['x-webhook-signature'] ||
+    req.headers['btcpay-sig'] ||
+    req.headers['x-nowpayments-sig'] ||
+    req.headers['hmac'] ||
     req.headers['x-fedapay-signature'] ||
     req.headers['x-paystack-signature'] ||
     req.headers['stripe-signature'] ||
+    req.body?.verify_hash ||
     ''
   );
 
-  const secretByProvider: Record<string, string | undefined> = {
-    paypal: process.env.PAYPAL_WEBHOOK_ID,
-    stripe: process.env.STRIPE_WEBHOOK_SECRET,
-    mobile_money: process.env.FEDAPAY_WEBHOOK_SECRET || process.env.PAYSTACK_SECRET_KEY,
-    acquiring_card: process.env.ACQUIRER_HMAC_SECRET,
-    crypto: process.env.BTCPAY_WEBHOOK_SECRET,
-    bank_transfer: process.env.OPEN_BANKING_WEBHOOK_SECRET,
+  const secretByProvider: Record<string, { secret?: string; algo: 'sha256' | 'sha512' | 'sha1' }> = {
+    paygate_to: { secret: process.env.PAYGATE_TO_CALLBACK_SECRET, algo: 'sha256' },
+    stripe: { secret: process.env.STRIPE_WEBHOOK_SECRET, algo: 'sha256' },
+    paypal: { secret: process.env.PAYPAL_WEBHOOK_ID, algo: 'sha256' },
+    nowpayments_polygon: { secret: process.env.NOWPAYMENTS_IPN_SECRET, algo: 'sha512' },
+    paymegate: { secret: process.env.PAYMEGATE_WEBHOOK_SECRET, algo: 'sha256' },
+    oxapay: { secret: process.env.OXAPAY_MERCHANT_API_KEY, algo: 'sha512' },
+    plisio: { secret: process.env.PLISIO_SECRET_KEY, algo: 'sha1' },
+    btcpay: { secret: process.env.BTCPAY_WEBHOOK_SECRET, algo: 'sha256' },
+    mobile_money: { secret: process.env.FEDAPAY_WEBHOOK_SECRET || process.env.PAYSTACK_SECRET_KEY, algo: 'sha256' },
+    acquiring_card: { secret: process.env.ACQUIRER_HMAC_SECRET, algo: 'sha256' },
+    bank_transfer: { secret: process.env.OPEN_BANKING_WEBHOOK_SECRET, algo: 'sha256' },
+    crypto: { secret: process.env.PAYMENT_WEBHOOK_HMAC_SECRET, algo: 'sha256' },
   };
 
-  const secret = secretByProvider[provider] || process.env.PAYMENT_WEBHOOK_HMAC_SECRET || '';
-  if (!verifyHmacTimingSafe(rawBody, sigHeader, secret)) {
+  const cfg = secretByProvider[provider] || { secret: process.env.PAYMENT_WEBHOOK_HMAC_SECRET, algo: 'sha256' as const };
+  if (!verifyHmacTimingSafe(rawBody, sigHeader, cfg.secret || '', cfg.algo)) {
     return res.status(401).json({ error: 'Signature webhook invalide' });
   }
 
-  const eventId = String(req.body?.id || req.body?.eventId || '');
+  const eventId = String(req.body?.id || req.body?.eventId || req.body?.payment_id || req.body?.trackId || '');
   if (!eventId) return res.status(400).json({ error: 'Identifiant événement requis' });
   if (processedEvents.has(eventId)) return res.json({ ok: true, duplicate: true });
 
   processedEvents.add(eventId);
-  // TODO: Vérifier le montant/devise côté API fournisseur puis mettre à jour la commande en base
+  // TODO: Vérifier le montant et la devise côté base de données avant passage en confirmed
   return res.json({ ok: true, provider, eventId, status: 'verified_server_side' });
 }
 `;
 
-  return { envVars, envExampleContent, webhookHandlerTs };
+  return { envVars: uniqueEnvVars, envExampleContent, webhookHandlerTs };
 }
 
-// Registre en mémoire pour les commandes sandbox et l'idempotence webhook (jamais de paiement réel)
 const sandboxOrders = new Map<string, NormalizedPaymentOrder>();
 const processedWebhookKeys = new Set<string>();
 
 export async function verifyCryptoTransactionOnChain(params: {
-  network: 'bitcoin' | 'ethereum' | 'tron';
+  network: 'bitcoin' | 'ethereum' | 'polygon' | 'tron';
   txHash: string;
   expectedAddress?: string;
 }): Promise<{
@@ -453,7 +645,7 @@ export async function verifyCryptoTransactionOnChain(params: {
     }
   }
 
-  if (params.network === 'ethereum') {
+  if (params.network === 'ethereum' || params.network === 'polygon') {
     if (!/^0x[a-fA-F0-9]{64}$/.test(hash)) {
       return {
         verified: false,
@@ -462,8 +654,10 @@ export async function verifyCryptoTransactionOnChain(params: {
         message: 'Format de hash EVM invalide (0x + 64 caractères hexadécimaux attendus).',
       };
     }
+    const rpcEndpoint =
+      params.network === 'polygon' ? 'https://polygon-rpc.com' : 'https://cloudflare-eth.com';
     try {
-      const rpcResp = await fetch('https://cloudflare-eth.com', {
+      const rpcResp = await fetch(rpcEndpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -479,7 +673,7 @@ export async function verifyCryptoTransactionOnChain(params: {
           verified: false,
           confirmations: 0,
           status: 'pending_verification',
-          message: `RPC Ethereum indisponible (HTTP ${rpcResp.status}).`,
+          message: `RPC ${params.network} indisponible (HTTP ${rpcResp.status}).`,
         };
       }
       const rpcJson = (await rpcResp.json()) as {
@@ -490,7 +684,7 @@ export async function verifyCryptoTransactionOnChain(params: {
           verified: false,
           confirmations: 0,
           status: 'pending_verification',
-          message: 'Transaction EVM non minée ou appartenant à un autre réseau (Polygon/BSC/Tron).',
+          message: `Transaction introuvable sur ${params.network} (non minée ou autre réseau).`,
         };
       }
       const ok = rpcJson.result.status === '0x1';
@@ -499,8 +693,8 @@ export async function verifyCryptoTransactionOnChain(params: {
         confirmations: ok ? 1 : 0,
         status: ok ? 'confirmed' : 'failed',
         message: ok
-          ? `Transaction Ethereum confirmée (${rpcJson.result.blockNumber}).`
-          : 'Transaction Ethereum exécutée mais en échec (status 0x0).',
+          ? `Transaction ${params.network} confirmée (${rpcJson.result.blockNumber}).`
+          : `Transaction ${params.network} exécutée mais en échec (status 0x0).`,
       };
     } catch (err) {
       return {
@@ -516,7 +710,7 @@ export async function verifyCryptoTransactionOnChain(params: {
     verified: false,
     confirmations: 0,
     status: 'pending_verification',
-    message: 'Vérification automatique non branchée pour ce réseau : utilisez BTCPay/passerelle ou un fournisseur RPC dédié.',
+    message: 'Vérification automatique non branchée pour Tron : utilisez NOWPayments / OxaPay ou un nœud TronGrid dédié.',
   };
 }
 
@@ -555,19 +749,11 @@ export function registerPaymentRoutes(
 
   app.post('/api/payments/eligibility', requireOwnerAuth, (req: Request, res: Response) => {
     const body = req.body ?? {};
-    const validKinds: PaymentProviderKind[] = [
-      'paypal',
-      'bank_transfer',
-      'crypto',
-      'acquiring_card',
-      'stripe',
-      'mobile_money',
-    ];
     const selectedAdapters = Array.isArray(body.selectedAdapters)
       ? body.selectedAdapters.filter((a: unknown): a is PaymentProviderKind =>
-          validKinds.includes(String(a) as PaymentProviderKind)
+          ALL_PAYMENT_PROVIDER_KINDS.includes(String(a) as PaymentProviderKind)
         )
-      : (['paypal', 'bank_transfer'] as PaymentProviderKind[]);
+      : (['stripe', 'paypal', 'bank_transfer'] as PaymentProviderKind[]);
 
     const result = evaluatePaymentEligibility({
       merchantCountry: String(body.merchantCountry || 'FR'),
@@ -581,32 +767,19 @@ export function registerPaymentRoutes(
   });
 
   app.post('/api/payments/webhook-blueprint', requireOwnerAuth, (req: Request, res: Response) => {
-    const validKinds: PaymentProviderKind[] = [
-      'paypal',
-      'bank_transfer',
-      'crypto',
-      'acquiring_card',
-      'stripe',
-      'mobile_money',
-    ];
     const selectedAdapters = Array.isArray(req.body?.selectedAdapters)
       ? req.body.selectedAdapters.filter((a: unknown): a is PaymentProviderKind =>
-          validKinds.includes(String(a) as PaymentProviderKind)
+          ALL_PAYMENT_PROVIDER_KINDS.includes(String(a) as PaymentProviderKind)
         )
-      : (['paypal', 'bank_transfer'] as PaymentProviderKind[]);
+      : (['stripe', 'paypal', 'bank_transfer'] as PaymentProviderKind[]);
     const blueprint = generatePaymentWebhookBlueprint(selectedAdapters);
     res.json({ ok: true, ...blueprint });
   });
 
-  // Cycle de vie normalisé en mode SANDBOX uniquement (aucun paiement réel débité)
   app.post('/api/payments/sandbox/orders', requireOwnerAuth, (req: Request, res: Response) => {
     const body = req.body ?? {};
     const provider = String(body.provider || 'bank_transfer') as PaymentProviderKind;
-    if (
-      !['paypal', 'bank_transfer', 'crypto', 'acquiring_card', 'stripe', 'mobile_money'].includes(
-        provider
-      )
-    ) {
+    if (!ALL_PAYMENT_PROVIDER_KINDS.includes(provider)) {
       res.status(400).json({ error: 'Adaptateur de paiement inconnu.' });
       return;
     }
@@ -665,7 +838,6 @@ export function registerPaymentRoutes(
     const now = new Date().toISOString();
 
     if (action === 'submit_proof') {
-      // Une preuve/capture seule passe uniquement en attente de vérification admin — JAMAIS confirmée automatiquement
       order.status = 'pending_verification';
       order.proofReference = String(req.body?.proofReference || 'justificatif-fourni').slice(0, 160);
       order.events.push({
@@ -723,7 +895,7 @@ export function registerPaymentRoutes(
   });
 
   app.post('/api/payments/crypto/verify', requireOwnerAuth, aiRateLimiter, async (req: Request, res: Response) => {
-    const network = String(req.body?.network || 'bitcoin') as 'bitcoin' | 'ethereum' | 'tron';
+    const network = String(req.body?.network || 'bitcoin') as 'bitcoin' | 'ethereum' | 'polygon' | 'tron';
     const txHash = String(req.body?.txHash || '').trim();
     const expectedAddress = typeof req.body?.expectedAddress === 'string' ? req.body.expectedAddress.trim() : undefined;
 

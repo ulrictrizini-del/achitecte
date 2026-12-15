@@ -35,7 +35,7 @@ service cloud.firestore {
 
     // Single-owner private studio restriction
     function isAuthorizedOwner() {
-      return isVerified() && request.auth.token.email == 'gabaski484@gmail.com';
+      return isVerified() && request.auth.token.email == 'ulrichzamb@gmail.com';
     }
 
     function isAdmin() {

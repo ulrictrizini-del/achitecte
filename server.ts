@@ -8,7 +8,16 @@ import { fileURLToPath } from 'node:url';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { type DecodedIdToken, getAuth } from 'firebase-admin/auth';
 import { ThinkingLevel, Type } from '@google/genai';
-import { aiRegistry } from './src/server/aiProvider.ts';
+import {
+  aiRegistry,
+  AiProviderError,
+  classifyAiError,
+  executeAiWithMode,
+  getAiDiagnosticLogs,
+  normalizeExecutionMode,
+  recordAiDiagnosticLog,
+  sanitizeDiagnosticMessage,
+} from './src/server/aiProvider.ts';
 import {
   discoverAvailableGeminiModels,
   executeProviderConnectionTest,
@@ -26,6 +35,7 @@ import {
 } from './src/server/integrationVault.ts';
 import { registerAuditorRoutes } from './src/server/projectAuditorServer.ts';
 import { registerPaymentRoutes } from './src/server/paymentEngine.ts';
+import { registerGrowthRoutes } from './src/server/growthCenterServer.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -44,11 +54,13 @@ const adminApp = getApps().length
   : initializeApp({ projectId: firebaseConfig.projectId });
 const adminAuth = getAuth(adminApp);
 
-const AUTHORIZED_OWNER_EMAIL = (process.env.OWNER_EMAIL || 'gabaski484@gmail.com').trim().toLowerCase();
+const AUTHORIZED_OWNER_EMAIL = (process.env.OWNER_EMAIL || 'ulrichzamb@gmail.com').trim().toLowerCase();
+const SERVER_STRICT_AUTH = process.env.STUDIO_STRICT_AUTH === 'true';
 
 interface AuthenticatedRequest extends Request {
   ownerToken?: DecodedIdToken;
   ownerIdToken?: string;
+  isOpenAccessSession?: boolean;
 }
 
 interface RateBucket {
@@ -188,8 +200,16 @@ async function requireOwnerAuth(
   res: Response,
   next: NextFunction
 ): Promise<void> {
+  const clientOpenHeader = String(req.headers['x-studio-open-access'] || '');
+  const allowOpenAccess = !SERVER_STRICT_AUTH && clientOpenHeader !== '0';
   const authHeader = req.headers.authorization;
+
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    if (allowOpenAccess) {
+      req.isOpenAccessSession = true;
+      next();
+      return;
+    }
     res.status(401).json({
       error: 'Authentification requise : jeton session manquant.',
     });
@@ -198,6 +218,11 @@ async function requireOwnerAuth(
 
   const idToken = authHeader.slice('Bearer '.length).trim();
   if (!idToken) {
+    if (allowOpenAccess) {
+      req.isOpenAccessSession = true;
+      next();
+      return;
+    }
     res.status(401).json({
       error: 'Authentification requise : jeton session vide.',
     });
@@ -208,7 +233,7 @@ async function requireOwnerAuth(
     const decoded = await adminAuth.verifyIdToken(idToken);
     const tokenEmail = (decoded.email || '').trim().toLowerCase();
 
-    if (!tokenEmail || tokenEmail !== AUTHORIZED_OWNER_EMAIL) {
+    if (!allowOpenAccess && (!tokenEmail || tokenEmail !== AUTHORIZED_OWNER_EMAIL)) {
       console.warn(`[SECURITY] Rejected API access on ${req.path} from unauthorized account.`);
       res.status(403).json({
         error: 'Accès refusé : cette application est réservée exclusivement au propriétaire autorisé.',
@@ -216,7 +241,7 @@ async function requireOwnerAuth(
       return;
     }
 
-    if (decoded.email_verified !== true) {
+    if (!allowOpenAccess && decoded.email_verified !== true) {
       res.status(403).json({
         error: 'Adresse e-mail non vérifiée : veuillez vérifier votre e-mail avant d’utiliser l’API.',
       });
@@ -227,6 +252,11 @@ async function requireOwnerAuth(
     req.ownerIdToken = idToken;
     next();
   } catch {
+    if (allowOpenAccess) {
+      req.isOpenAccessSession = true;
+      next();
+      return;
+    }
     res.status(401).json({
       error: 'Session expirée ou invalide. Veuillez vous reconnecter.',
     });
@@ -293,786 +323,6 @@ async function createServer() {
   });
 
   app.use(express.json({ limit: '5mb' }));
-
-  // Sonde de disponibilité (Render / hébergement Node.js, aucune donnée sensible exposée)
-  app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({
-      ok: true,
-      status: 'up',
-      timestamp: new Date().toISOString(),
-    });
-  });
-
-  // Protection anti-force brute sur les tentatives de connexion
-  app.post('/api/auth/login-guard', (req: Request, res: Response) => {
-    const ip = getClientIp(req);
-    const action = typeof req.body?.action === 'string' ? req.body.action : 'status';
-
-    if (action === 'failure') {
-      const state = recordFailedLoginAttempt(ip);
-      if (state.locked) {
-        res.setHeader('Retry-After', String(state.retryAfterSeconds));
-        res.status(429).json(state);
-        return;
-      }
-      res.json(state);
-      return;
-    }
-
-    const state = getLoginBucketState(ip);
-    if (state.locked) {
-      res.setHeader('Retry-After', String(state.retryAfterSeconds));
-      res.status(429).json(state);
-      return;
-    }
-    res.json(state);
-  });
-
-  // Vérification de session et configuration IA réservée au propriétaire authentifié
-  app.get('/api/auth/session', requireOwnerAuth, (req: AuthenticatedRequest, res: Response) => {
-    loginAttemptBuckets.delete(getClientIp(req));
-    const primaryProvider = aiRegistry.get();
-    res.json({
-      ok: true,
-      authorized: true,
-      uid: req.ownerToken?.uid,
-      email: req.ownerToken?.email,
-      emailVerified: Boolean(req.ownerToken?.email_verified),
-      aiConfigured: primaryProvider.isConfigured(),
-      provider: primaryProvider.id,
-      model: primaryProvider.defaultModel,
-      providers: aiRegistry.listSummaries(),
-      timestamp: new Date().toISOString(),
-    });
-  });
-
-  // Découverte réelle des modèles Gemini disponibles pour la clé configurée + compatibilité Interactions API
-  app.get('/api/ai/models', requireOwnerAuth, async (_req: Request, res: Response) => {
-    const geminiDiscovery = await discoverAvailableGeminiModels();
-    res.json({
-      ok: true,
-      providers: aiRegistry.listSummaries(),
-      gemini: geminiDiscovery,
-      checkedAt: new Date().toISOString(),
-    });
-  });
-
-  // 1. Analyse et structuration du fonctionnement libre (Module 2 - Étape D)
-  app.post('/api/ai/analyze-workflow', requireOwnerAuth, aiRateLimiter, async (req: Request, res: Response) => {
-    const provider = aiRegistry.get(req.body?.providerId);
-    if (!provider.isConfigured()) {
-      res.status(503).json({
-        error: 'Clé API Gemini non configurée côté serveur. Vérifiez les secrets d’environnement ou utilisez le moteur local hors ligne.',
-      });
-      return;
-    }
-
-    try {
-      const { projectIdentity, projectTypes, selectedFeatures, workflowDescription } = req.body ?? {};
-      const desc = sanitizeText(workflowDescription, 15000);
-      if (!desc.trim()) {
-        res.status(400).json({ error: "Veuillez décrire le fonctionnement souhaité avant de lancer l'analyse." });
-        return;
-      }
-
-      const aiRes = await provider.generate({
-        model: typeof req.body?.model === 'string' ? req.body.model : undefined,
-        useInteractionsApi: Boolean(req.body?.useInteractionsApi),
-        contents: `Analyse ce projet numérique et transforme l'explication libre en processus métiers structurés.
-Identité du projet: ${JSON.stringify(projectIdentity ?? {})}
-Types de sites/logiciels: ${JSON.stringify(projectTypes ?? [])}
-Fonctionnalités déjà cochées: ${JSON.stringify(selectedFeatures ?? [])}
-Description libre du fonctionnement:
-${desc}
-
-Réponds uniquement en JSON valide selon le schéma demandé, en français professionnel.`,
-        systemInstruction:
-          "Tu es un architecte logiciel senior et analyste métier. Transforme les descriptions utilisateurs en processus métiers rigoureux, identifie les entités de données, les points d'intégration et détecte les fonctionnalités critiques manquantes sans rien inventer de farfelu.",
-        thinkingLevel: ThinkingLevel.MEDIUM,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            processes: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  id: { type: Type.STRING },
-                  title: { type: Type.STRING },
-                  actor: { type: Type.STRING },
-                  trigger: { type: Type.STRING },
-                  steps: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  outputs: { type: Type.ARRAY, items: { type: Type.STRING } },
-                },
-              },
-            },
-            missingFeaturesDetected: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  featureName: { type: Type.STRING },
-                  reason: { type: Type.STRING },
-                  recommendedFeatureId: { type: Type.STRING },
-                },
-              },
-            },
-            dataEntitiesDetected: { type: Type.ARRAY, items: { type: Type.STRING } },
-            integrationPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
-          },
-        },
-      });
-
-      const parsed = parseJsonSafe<Record<string, unknown>>(
-        aiRes.text,
-        "Réponse IA vide lors de l'analyse de fonctionnement."
-      );
-      res.json({
-        ...parsed,
-        generatedBy: 'gemini_ai',
-        generatedAt: new Date().toISOString(),
-      });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Erreur inconnue fournisseur IA';
-      res.status(502).json({ error: `Erreur lors de l'analyse IA: ${message}` });
-    }
-  });
-
-  // 2. Suggestion de fonctionnalités complémentaires (Module 2 - Étape C & F)
-  app.post('/api/ai/suggest-features', requireOwnerAuth, aiRateLimiter, async (req: Request, res: Response) => {
-    const provider = aiRegistry.get(req.body?.providerId);
-    if (!provider.isConfigured()) {
-      res.status(503).json({
-        error: 'Clé API Gemini non configurée côté serveur. Vérifiez les secrets d’environnement.',
-      });
-      return;
-    }
-
-    try {
-      const { framingData, availableFeatures } = req.body ?? {};
-      const aiRes = await provider.generate({
-        model: typeof req.body?.model === 'string' ? req.body.model : undefined,
-        contents: `En fonction du cadrage suivant, suggère 5 à 8 fonctionnalités complémentaires pertinentes parmi les fonctionnalités disponibles ou sous forme de modules personnalisés.
-Projet: ${JSON.stringify(framingData?.identity ?? {})}
-Besoins techniques & volume: ${JSON.stringify(framingData?.technicalNeeds ?? {})}
-Types: ${JSON.stringify(framingData?.projectTypes ?? [])}
-Fonctionnalités déjà sélectionnées: ${JSON.stringify(framingData?.selectedFeatures ?? [])}
-Catalogue disponible (IDs et noms): ${JSON.stringify((availableFeatures ?? []).slice(0, 60))}`,
-        systemInstruction:
-          "Tu es un chef de produit senior. Suggère uniquement des fonctionnalités à forte valeur métier adaptées au niveau d'ambition et au modèle économique du projet, en français.",
-        thinkingLevel: ThinkingLevel.LOW,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            suggestions: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  featureId: { type: Type.STRING },
-                  name: { type: Type.STRING },
-                  priority: { type: Type.STRING },
-                  rationale: { type: Type.STRING },
-                },
-              },
-            },
-          },
-        },
-      });
-
-      const parsed = parseJsonSafe<Record<string, unknown>>(aiRes.text, 'Réponse IA vide');
-      res.json(parsed);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Erreur fournisseur IA';
-      res.status(502).json({ error: `Erreur lors de la suggestion IA: ${message}` });
-    }
-  });
-
-  // 3. Architecture intelligente & Recommandations enrichies (3 niveaux + 10 critères complets)
-  app.post('/api/ai/architecture-and-stack', requireOwnerAuth, aiRateLimiter, async (req: Request, res: Response) => {
-    const provider = aiRegistry.get(req.body?.providerId);
-    if (!provider.isConfigured()) {
-      res.status(503).json({
-        error: 'Clé API Gemini non configurée côté serveur. Vérifiez les secrets d’environnement.',
-      });
-      return;
-    }
-
-    try {
-      const { framingData, catalogTools, adminRules } = req.body ?? {};
-      const pref = String(framingData?.budget?.globalPreference || 'freemium');
-      const maxMonthly = Number(framingData?.budget?.maxMonthlyBudget ?? 0);
-      const isFreePref = ['gratuit_uniquement', 'moins_cher_possible', 'open_source_uniquement'].includes(pref) || maxMonthly === 0;
-
-      const aiRes = await provider.generate({
-        model: typeof req.body?.model === 'string' ? req.body.model : undefined,
-        contents: `Conçois l'architecture logicielle et les 3 propositions technologiques (economique, equilibree, professionnelle) pour ce projet.
-CRITÈRES D'ANALYSE OBLIGATOIRES :
-- Type et catégorie du projet, fonctionnalités demandées.
-- Nombre d'utilisateurs estimé, besoins de stockage et traitement, automatisations, intégrations externes, sécurité, contraintes géographiques, budget disponible (${maxMonthly} ${framingData?.budget?.currency ?? 'EUR'}/mois), préférence (${pref}) et potentiel d'évolution.
-- RÈGLES IMPÉRATIVES :
-  1. Ne recommande PAS systématiquement des architectures complexes : un simple site vitrine/portfolio/landing sans compte ni paiement doit rester léger (JAMstack / statique + formulaire email, sans base relationnelle superflue ni CRM).
-  2. ${isFreePref ? "L'utilisateur privilégie le GRATUIT / BUDGET MINIMAL : la proposition 'economique' doit privilégier uniquement des paliers gratuits permanents ou open source SANS carte bancaire requise." : "Propose 3 niveaux cohérents avec le cadrage."}
-  3. TRANSPARENCE TARIFAIRE STRICTE : ne présente JAMAIS un essai temporaire (ex. crédits Railway limités dans le temps, AWS Free Tier 12 mois) comme un forfait gratuit permanent. Si un outil exige une carte bancaire à l'inscription (ex. Railway, Amazon S3, Cloudflare R2), signale-le explicitement dans budgetWarnings et limits.
-  4. Pour CHAQUE composition (economique, equilibree, professionnelle), fournis obligatoirement : architectureStyle, componentRoles (rôle de chaque composant), pros, cons, compatibilitySummary, technicalDependencies, implementationDifficulty (Débutant/Intermédiaire/Avancé), initialEstimatedCost, recurringEstimatedCost, limits, alternatives et budgetWarnings.
-  5. N'invente pas de prix exacts non vérifiés : présente les coûts comme des estimations à confirmer.
-  6. Utilise en priorité les IDs d'outils du catalogue fourni.
-${adminRules && adminRules.length > 0 ? `\nRÈGLES ET RÉFÉRENTIELS ADMIN ACTIFS : ${JSON.stringify(adminRules)}` : ''}
-
-Données de cadrage: ${JSON.stringify(framingData ?? {})}
-Outils disponibles (résumé): ${JSON.stringify((catalogTools ?? []).slice(0, 90))}`,
-        systemInstruction:
-          'Tu es un architecte cloud et logiciel principal. Produis une analyse architecturale rigoureuse, proportionnée, honnête sur les coûts, les cartes bancaires requises et les essais temporaires, et complète sur les 3 paliers demandés.',
-        thinkingLevel: ThinkingLevel.HIGH,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            recommendedPatternId: { type: Type.STRING },
-            recommendedPatternName: { type: Type.STRING },
-            rationale: { type: Type.STRING },
-            alternatives: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  patternId: { type: Type.STRING },
-                  patternName: { type: Type.STRING },
-                  tradeoff: { type: Type.STRING },
-                },
-              },
-            },
-            components: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  layer: { type: Type.STRING },
-                  responsibility: { type: Type.STRING },
-                  recommendedTool: { type: Type.STRING },
-                },
-              },
-            },
-            dependencies: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  from: { type: Type.STRING },
-                  to: { type: Type.STRING },
-                  protocol: { type: Type.STRING },
-                },
-              },
-            },
-            databaseDesign: {
-              type: Type.OBJECT,
-              properties: {
-                engine: { type: Type.STRING },
-                tables: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      name: { type: Type.STRING },
-                      fields: { type: Type.ARRAY, items: { type: Type.STRING } },
-                      relations: { type: Type.ARRAY, items: { type: Type.STRING } },
-                    },
-                  },
-                },
-              },
-            },
-            storageSolution: { type: Type.STRING },
-            hostingSolution: { type: Type.STRING },
-            apiNeeds: { type: Type.ARRAY, items: { type: Type.STRING } },
-            automationsNeeded: { type: Type.ARRAY, items: { type: Type.STRING } },
-            securityMeasures: { type: Type.ARRAY, items: { type: Type.STRING } },
-            maintenanceAndBackup: { type: Type.STRING },
-            compositions: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  tier: { type: Type.STRING },
-                  label: { type: Type.STRING },
-                  description: { type: Type.STRING },
-                  architectureStyle: { type: Type.STRING },
-                  estimatedMonthlyRange: { type: Type.STRING },
-                  initialEstimatedCost: { type: Type.STRING },
-                  recurringEstimatedCost: { type: Type.STRING },
-                  implementationDifficulty: { type: Type.STRING },
-                  compatibilitySummary: { type: Type.STRING },
-                  technicalDependencies: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  pros: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  cons: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  limits: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  alternatives: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  budgetWarnings: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  componentRoles: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        component: { type: Type.STRING },
-                        tool: { type: Type.STRING },
-                        role: { type: Type.STRING },
-                      },
-                    },
-                  },
-                  toolsList: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        category: { type: Type.STRING },
-                        toolId: { type: Type.STRING },
-                      },
-                    },
-                  },
-                },
-              },
-            },
-          },
-        },
-      });
-
-      const rawParsed = parseJsonSafe<{
-        compositions?: Array<{
-          tier: string;
-          label: string;
-          description: string;
-          architectureStyle?: string;
-          estimatedMonthlyRange: string;
-          initialEstimatedCost?: string;
-          recurringEstimatedCost?: string;
-          implementationDifficulty?: 'Débutant' | 'Intermédiaire' | 'Avancé';
-          compatibilitySummary?: string;
-          technicalDependencies?: string[];
-          pros?: string[];
-          cons?: string[];
-          limits?: string[];
-          alternatives?: string[];
-          budgetWarnings: string[];
-          componentRoles?: { component: string; tool: string; role: string }[];
-          toolsList?: Array<{ category: string; toolId: string }>;
-        }>;
-        [key: string]: unknown;
-      }>(aiRes.text, 'Réponse IA architecture vide');
-
-      const compositions = (rawParsed.compositions ?? []).map((comp) => {
-        const toolsByCategory: Record<string, string> = {};
-        for (const item of comp.toolsList ?? []) {
-          if (item.category && item.toolId) {
-            toolsByCategory[item.category] = item.toolId;
-          }
-        }
-        return {
-          tier: comp.tier,
-          label: comp.label,
-          description: comp.description,
-          architectureStyle: comp.architectureStyle || '',
-          estimatedMonthlyRange: comp.estimatedMonthlyRange,
-          initialEstimatedCost: comp.initialEstimatedCost || 'À confirmer',
-          recurringEstimatedCost: comp.recurringEstimatedCost || comp.estimatedMonthlyRange,
-          implementationDifficulty: comp.implementationDifficulty || 'Intermédiaire',
-          compatibilitySummary: comp.compatibilitySummary || '',
-          technicalDependencies: comp.technicalDependencies ?? [],
-          pros: comp.pros ?? [],
-          cons: comp.cons ?? [],
-          limits: comp.limits ?? [],
-          alternatives: comp.alternatives ?? [],
-          budgetWarnings: comp.budgetWarnings ?? [],
-          componentRoles: comp.componentRoles ?? [],
-          toolsByCategory,
-        };
-      });
-
-      res.json({
-        ...rawParsed,
-        compositions,
-        generatedBy: 'gemini_ai',
-        generatedAt: new Date().toISOString(),
-      });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Erreur fournisseur IA';
-      res.status(502).json({ error: `Erreur lors de la génération d'architecture: ${message}` });
-    }
-  });
-
-  // 4. Générateur A : Prompt Principal Universel pour Nouveau Projet
-  app.post('/api/ai/generate-prompt', requireOwnerAuth, aiRateLimiter, async (req: Request, res: Response) => {
-    const provider = aiRegistry.get(req.body?.providerId);
-    if (!provider.isConfigured()) {
-      res.status(503).json({
-        error: 'Clé API Gemini non configurée côté serveur. Vérifiez les secrets d’environnement.',
-      });
-      return;
-    }
-
-    try {
-      const { framingData, architecture, chosenStack, paymentArchitecture, targetAI, adminRulesAndTemplates } = req.body ?? {};
-      const target = sanitizeText(targetAI || 'Google AI Studio', 80);
-
-      const aiRes = await provider.generate({
-        model: typeof req.body?.model === 'string' ? req.body.model : undefined,
-        useInteractionsApi: Boolean(req.body?.useInteractionsApi),
-        contents: `Génère UN PROMPT D'INGÉNIERIE LOGICIELLE UNIQUE (Générateur A — Nouveau projet), extrêmement détaillé, structuré et directement exploitable dans l'IA de développement cible : ${target}.
-
-Le prompt doit obligatoirement suivre ces 23 sections adaptatives en Markdown (adapter la profondeur technique au type réel du projet — pour un site vitrine léger, indiquer explicitement « Non requis » sur les sections superflues comme l'authentification publique ou le back-office multi-rôles ; pour un SaaS, e-commerce, CRM, ERP, LMS ou application métier, détailler précisément tables, relations, RBAC serveur et webhooks) :
-1. Identité et rôle de l'IA développeuse
-2. Contexte du projet
-3. Objectif général
-4. Fonctionnalités détaillées
-5. Parcours utilisateur
-6. Interface utilisateur
-7. Espace administrateur
-8. Architecture technique
-9. Technologies recommandées
-10. Structure de la base de données
-11. Relations entre les données
-12. Authentification
-13. Permissions et sécurité
-14. API et intégrations externes
-15. Gestion des fichiers et médias
-16. Automatisations
-17. Sauvegarde et synchronisation
-18. Responsive design
-19. Tests fonctionnels
-20. Gestion des erreurs
-21. Déploiement
-22. Documentation
-23. Critères de validation finale
-
-EXIGENCES CRITIQUES À RESPECTER :
-- Système réellement fonctionnel (zéro maquette factice, zéro bouton sans action).
-- N'invente AUCUNE fonctionnalité ni intégration externe non demandée dans le cadrage.
-- Vérification des permissions/rôles côté serveur ; aucune clé API secrète dans le code navigateur ; documenter les variables dans \`.env.example\`.
-- Signaler explicitement si un service choisi implique un essai temporaire ou une carte bancaire requise ; respecter strictement la préférence budgétaire (gratuit/open source si demandée).
-- N'utiliser aucun modèle IA obsolète (ex. jamais gemini-1.5-* ou gemini-2.0-* ni gpt-3.5). Utiliser les modèles actuels via le SDK officiel côté serveur.
-- Si l'architecture de paiement universelle est activée dans le cadrage, intégrer le moteur modulaire indépendant (adaptateurs PayPal / Virement / Crypto / Carte acquéreuse sans imposer Stripe ou Mollie, cycle de vie serveur normalisé, vérification blockchain/serveur, idempotence webhooks, zéro stockage PAN/CVV, distinction stricte entre architecture générée et compte marchand activé).
-- Adapter les directives à la plateforme cible (${target}).
-${adminRulesAndTemplates && adminRulesAndTemplates.length > 0 ? `\nRÈGLES ET MODÈLES ADMIN À RESPECTER :\n${JSON.stringify(adminRulesAndTemplates)}` : ''}
-
-DONNÉES DU PROJET :
-Cadrage complet : ${JSON.stringify(framingData ?? {})}
-Architecture retenue : ${JSON.stringify(architecture ?? {})}
-Stack retenue : ${JSON.stringify(chosenStack ?? {})}
-Architecture Paiement Universelle (sans secrets) : ${JSON.stringify(paymentArchitecture ?? null)}`,
-        systemInstruction:
-          "Tu es un directeur technique (CTO) expert en ingénierie de prompts pour plateformes de génération logicielle (Google AI Studio, Bolt.diy, Bolt.new, Lovable, Replit, v0). Rédige un cahier d'instructions complet en Markdown clair, précis, proportionné et immédiatement exécutable en 23 sections.",
-        thinkingLevel: ThinkingLevel.HIGH,
-      });
-
-      res.json({
-        prompt: aiRes.text,
-        modelUsed: aiRes.modelUsed,
-        mode: 'gemini_ai',
-        generatedAt: new Date().toISOString(),
-      });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Erreur fournisseur IA';
-      res.status(502).json({ error: `Erreur lors de la génération du prompt: ${message}` });
-    }
-  });
-
-  // 5. Analyse d'un projet existant (Inventaire strict + Fusion intelligente + Analyse comparative)
-  app.post('/api/ai/analyze-existing-project', requireOwnerAuth, aiRateLimiter, async (req: Request, res: Response) => {
-    const provider = aiRegistry.get(req.body?.providerId);
-    if (!provider.isConfigured()) {
-      res.status(503).json({
-        error: 'Clé API Gemini non configurée côté serveur. Vérifiez les secrets d’environnement ou utilisez le moteur local.',
-      });
-      return;
-    }
-
-    try {
-      const { existingProject, framingData, architecture, adminRules } = req.body ?? {};
-      const docsSummary = Array.isArray(existingProject?.uploadedDocuments)
-        ? existingProject.uploadedDocuments.map((d: Record<string, unknown>) => ({
-            name: sanitizeText(d.name, 160),
-            docType: sanitizeText(d.docType, 60),
-            textExtract: sanitizeText(d.textExtract, 4000),
-          }))
-        : [];
-
-      const aiRes = await provider.generate({
-        model: typeof req.body?.model === 'string' ? req.body.model : undefined,
-        contents: `Effectue l'inventaire technique honnête, l'analyse de fusion intelligente et l'analyse comparative d'un PROJET EXISTANT avant la génération du prompt de mise à jour.
-
-RÈGLES D'HONNÊTETÉ ABSOLUES (INTERDICTION D'INVENTER) :
-- Distingue STRICTEMENT :
-  1. confirmedInfo : informations techniquement confirmées par des fichiers ou cahiers des charges fournis.
-  2. userProvidedInfo : informations déclarées par l'utilisateur dans le formulaire.
-  3. observedElements : uniquement ce qui a été fourni textuellement ou via documents joints (si seule une URL est fournie, tu n'as PAS accédé ni inspecté le code source, la base de données ou la configuration interne).
-  4. hypotheses : déductions techniques plausibles mais NON confirmées.
-  5. unknownInfo : zones d'ombre critiques (schéma exact, version dépendances, variables d'env, règles RBAC internes, etc.).
-  6. missingInfoToClarify : questions ou pièces à demander avant modification critique.
-  7. inspectionNotice : rappel explicite que l'URL seule ne permet pas d'inspecter le code source, la base de données ou la configuration serveur interne.
-
-- Produis aussi :
-  - fusion : analyse de fusion entre l'existant, les anciens prompts/documents, les nouvelles demandes et les recommandations du studio (composants réutilisables, bases/services conservés, doublons à éviter, incompatibilités ou contradictions entre anciennes et nouvelles instructions, migrations strictement nécessaires, éléments critiques à préserver : comptes, commandes, fichiers, intégrations, et liste exacte à ajouter / modifier / remplacer).
-  - comparative : avantages/inconvénients de l'architecture existante vs nouvelle architecture, risques de migration, coûts comparés, problèmes de compatibilité, gains attendus, fonctionnalités affectées, stratégie recommandée ('modification_minimale' | 'amelioration_architecture' | 'fusion_intelligente' | 'reconstruction_partielle') et justification finale. Évite toute réécriture totale par défaut.
-
-${adminRules && adminRules.length > 0 ? `RÈGLES ADMIN ACTIVES : ${JSON.stringify(adminRules)}\n` : ''}
-PROJET EXISTANT : ${JSON.stringify({ ...existingProject, uploadedDocuments: docsSummary })}
-CADRAGE CIBLE DU STUDIO : ${JSON.stringify({ identity: framingData?.identity, technicalNeeds: framingData?.technicalNeeds, budget: framingData?.budget })}
-ARCHITECTURE CIBLE DU STUDIO : ${JSON.stringify(architecture ? { recommendedPatternName: architecture.recommendedPatternName, databaseDesign: architecture.databaseDesign, hostingSolution: architecture.hostingSolution } : null)}`,
-        systemInstruction:
-          "Tu es un architecte logiciel principal spécialisé en reprise, audit et évolution non régressive d'applications en production. Ne prétends jamais avoir inspecté un code source ou une base de données sans preuve documentaire fournie.",
-        thinkingLevel: ThinkingLevel.HIGH,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            inventory: {
-              type: Type.OBJECT,
-              properties: {
-                confirmedInfo: { type: Type.ARRAY, items: { type: Type.STRING } },
-                userProvidedInfo: { type: Type.ARRAY, items: { type: Type.STRING } },
-                observedElements: { type: Type.ARRAY, items: { type: Type.STRING } },
-                hypotheses: { type: Type.ARRAY, items: { type: Type.STRING } },
-                unknownInfo: { type: Type.ARRAY, items: { type: Type.STRING } },
-                missingInfoToClarify: { type: Type.ARRAY, items: { type: Type.STRING } },
-                inspectionNotice: { type: Type.STRING },
-              },
-            },
-            fusion: {
-              type: Type.OBJECT,
-              properties: {
-                reusableComponents: { type: Type.ARRAY, items: { type: Type.STRING } },
-                preservedDatabasesAndServices: { type: Type.ARRAY, items: { type: Type.STRING } },
-                duplicatesDetected: { type: Type.ARRAY, items: { type: Type.STRING } },
-                incompatibilitiesAndContradictions: { type: Type.ARRAY, items: { type: Type.STRING } },
-                necessaryMigrationsOnly: { type: Type.ARRAY, items: { type: Type.STRING } },
-                preservedCriticalAssets: { type: Type.ARRAY, items: { type: Type.STRING } },
-                elementsToAdd: { type: Type.ARRAY, items: { type: Type.STRING } },
-                elementsToModify: { type: Type.ARRAY, items: { type: Type.STRING } },
-                elementsToReplace: { type: Type.ARRAY, items: { type: Type.STRING } },
-              },
-            },
-            comparative: {
-              type: Type.OBJECT,
-              properties: {
-                existingArchPros: { type: Type.ARRAY, items: { type: Type.STRING } },
-                existingArchCons: { type: Type.ARRAY, items: { type: Type.STRING } },
-                newArchPros: { type: Type.ARRAY, items: { type: Type.STRING } },
-                newArchCons: { type: Type.ARRAY, items: { type: Type.STRING } },
-                migrationRisks: { type: Type.ARRAY, items: { type: Type.STRING } },
-                costComparison: { type: Type.STRING },
-                compatibilityIssues: { type: Type.ARRAY, items: { type: Type.STRING } },
-                expectedGains: { type: Type.ARRAY, items: { type: Type.STRING } },
-                affectedFeatures: { type: Type.ARRAY, items: { type: Type.STRING } },
-                recommendedStrategy: { type: Type.STRING },
-                finalRecommendationRationale: { type: Type.STRING },
-              },
-            },
-          },
-        },
-      });
-
-      const parsed = parseJsonSafe<Record<string, unknown>>(aiRes.text, "Réponse vide lors de l'analyse de l'existant.");
-      res.json({
-        ...parsed,
-        generatedBy: 'gemini_ai',
-        generatedAt: new Date().toISOString(),
-      });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Erreur fournisseur IA';
-      res.status(502).json({ error: `Erreur lors de l'analyse du projet existant: ${message}` });
-    }
-  });
-
-  // 6. Générateur B : Prompt de Mise à Jour Non Régressive d'un Projet Existant
-  app.post('/api/ai/generate-update-prompt', requireOwnerAuth, aiRateLimiter, async (req: Request, res: Response) => {
-    const provider = aiRegistry.get(req.body?.providerId);
-    if (!provider.isConfigured()) {
-      res.status(503).json({
-        error: 'Clé API Gemini non configurée côté serveur. Vérifiez les secrets d’environnement ou utilisez le moteur local.',
-      });
-      return;
-    }
-
-    try {
-      const { existingProject, analysis, architecture, targetAI, strategy, adminRulesAndTemplates } = req.body ?? {};
-      const target = sanitizeText(targetAI || 'Google AI Studio', 80);
-      const rawStrategy = sanitizeText(strategy || existingProject?.selectedStrategy || 'fusion_intelligente', 40);
-      const strategyMap: Record<string, string> = {
-        conserver: 'modification_minimale',
-        modification_minimale: 'modification_minimale',
-        comparative: 'amelioration_architecture',
-        amelioration_architecture: 'amelioration_architecture',
-        fusion: 'fusion_intelligente',
-        fusion_intelligente: 'fusion_intelligente',
-        nouvelle: 'reconstruction_partielle',
-        reconstruction_partielle: 'reconstruction_partielle',
-      };
-      const chosenStrategy = strategyMap[rawStrategy] || 'fusion_intelligente';
-
-      const docsSummary = Array.isArray(existingProject?.uploadedDocuments)
-        ? existingProject.uploadedDocuments.map((d: Record<string, unknown>) => ({
-            name: sanitizeText(d.name, 160),
-            docType: sanitizeText(d.docType, 60),
-            textExtract: sanitizeText(d.textExtract, 5000),
-          }))
-        : [];
-
-      const aiRes = await provider.generate({
-        model: typeof req.body?.model === 'string' ? req.body.model : undefined,
-        contents: `Génère UN PROMPT DE MISE À JOUR NON RÉGRESSIVE (Générateur B — Projet existant) directement exploitable dans l'IA cible : ${target}.
-Stratégie architecturale retenue : ${chosenStrategy}.
-
-EXIGENCES OBLIGATOIRES À INTÉGRER EXHAUSTIVEMENT DANS LE PROMPT :
-A. INVENTAIRE ET AUDIT PRÉALABLE :
-- Exiger d'inspecter le code source réel (package.json, schémas, routes, config) avant toute modification.
-- Rappeler clairement ce qui est confirmé, ce qui vient de l'utilisateur, ce qui reste inconnu et l'interdiction absolue d'inventer le code source non fourni.
-B. DIRECTIVE DE STRATÉGIE ARCHITECTURALE (${chosenStrategy}) :
-- Si 'modification_minimale' : conserver strictement stack, BDD, tables/relations, APIs, services externes, authentification, rôles, conventions et hébergement. Modifications chirurgicales uniquement.
-- Si 'amelioration_architecture' : maintenir le socle et les données en place tout en modularisant, sécurisant et corrigeant les anomalies après analyse comparative.
-- Si 'fusion_intelligente' : réutiliser les modules sains, conserver données/intégrations, supprimer doublons, résoudre contradictions et appliquer uniquement des migrations additives.
-- Si 'reconstruction_partielle' : refondre UNIQUEMENT un sous-système défaillant identifié (jamais de réécriture totale par défaut) avec sauvegarde intégrale, migration rétrocompatible progressive, adaptateurs sans coupure, tests complets et rollback immédiat.
-C. LES 12 RÈGLES DE PROTECTION OBLIGATOIRES :
-${UPDATE_SAFEGUARD_RULES.map((r, i) => `${i + 1}. ${r}`).join('\n')}
-D. PLAN DE MIGRATION ADDITIVE, SAUVEGARDE ET RETOUR ARRIÈRE (ROLLBACK) + PROTOCOLE EN 10 ÉTAPES :
-${UPDATE_EXECUTION_PROTOCOL.join('\n')}
-
-${adminRulesAndTemplates && adminRulesAndTemplates.length > 0 ? `RÈGLES & TEMPLATES ADMIN :\n${JSON.stringify(adminRulesAndTemplates)}\n` : ''}
-DONNÉES DU PROJET EXISTANT : ${JSON.stringify({ ...existingProject, uploadedDocuments: docsSummary })}
-ANALYSE & INVENTAIRE : ${JSON.stringify(analysis ?? {})}
-ARCHITECTURE CIBLE ÉVENTUELLE : ${JSON.stringify(architecture ? { recommendedPatternName: architecture.recommendedPatternName, databaseDesign: architecture.databaseDesign, hostingSolution: architecture.hostingSolution } : null)}`,
-        systemInstruction:
-          "Tu es un architecte logiciel principal expert en évolution de systèmes en production sans régression. Rédige un prompt de mise à jour ultra-précis en Markdown français, adapté à l'IA cible, contenant l'audit préalable, toutes les protections, le plan de migration additive/sauvegarde/rollback et le protocole en 10 étapes.",
-        thinkingLevel: ThinkingLevel.HIGH,
-      });
-
-      res.json({
-        prompt: aiRes.text,
-        mode: 'gemini_ai',
-        generatedAt: new Date().toISOString(),
-      });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Erreur fournisseur IA';
-      res.status(502).json({ error: `Erreur lors de la génération du prompt de mise à jour: ${message}` });
-    }
-  });
-
-  // 7. Générateur de Stratégie SEO, Marketing et Rentabilisation (Module 7)
-  app.post('/api/ai/generate-marketing', requireOwnerAuth, aiRateLimiter, async (req: Request, res: Response) => {
-    const provider = aiRegistry.get(req.body?.providerId);
-    if (!provider.isConfigured()) {
-      res.status(503).json({
-        error: 'Clé API Gemini non configurée côté serveur. Vérifiez les secrets d’environnement.',
-      });
-      return;
-    }
-
-    try {
-      const { framingData } = req.body ?? {};
-      const aiRes = await provider.generate({
-        model: typeof req.body?.model === 'string' ? req.body.model : undefined,
-        contents: `Génère une stratégie SEO, marketing digital et rentabilisation complète en 17 points adaptée à ce projet et à son budget publicitaire.
-RÈGLES IMPÉRATIVES:
-- Si le budget publicitaire mensuel est nul ou très limité, privilégie le SEO, le contenu organique, les partenariats et les canaux gratuits.
-- Ne garantis JAMAIS un nombre exact de ventes ou de prospects : présente toutes les estimations comme des hypothèses à valider.
-
-Données du projet: ${JSON.stringify({
-          identity: framingData?.identity,
-          projectTypes: framingData?.projectTypes,
-          marketing: framingData?.marketing,
-        })}`,
-        systemInstruction:
-          'Tu es un expert en acquisition, SEO et croissance SaaS/E-commerce. Réponds uniquement en JSON valide en français, avec pragmatisme et rigueur.',
-        thinkingLevel: ThinkingLevel.MEDIUM,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            marketAnalysis: { type: Type.STRING },
-            targetAudienceProfile: { type: Type.STRING },
-            commercialPositioning: { type: Type.STRING },
-            valueProposition: { type: Type.STRING },
-            seoStrategy: { type: Type.STRING },
-            keywords: {
-              type: Type.OBJECT,
-              properties: {
-                primary: { type: Type.ARRAY, items: { type: Type.STRING } },
-                secondary: { type: Type.ARRAY, items: { type: Type.STRING } },
-                longTail: { type: Type.ARRAY, items: { type: Type.STRING } },
-              },
-            },
-            contentStrategy: { type: Type.STRING },
-            socialMediaStrategy: { type: Type.STRING },
-            advertisingStrategy: { type: Type.STRING },
-            editorialCalendar: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  week: { type: Type.STRING },
-                  theme: { type: Type.STRING },
-                  channels: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  deliverable: { type: Type.STRING },
-                },
-              },
-            },
-            campaignPlan: { type: Type.STRING },
-            budgetAllocation: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  channel: { type: Type.STRING },
-                  sharePercent: { type: Type.INTEGER },
-                  estimatedAmount: { type: Type.STRING },
-                  hypothesisNote: { type: Type.STRING },
-                },
-              },
-            },
-            conversionPages: { type: Type.ARRAY, items: { type: Type.STRING } },
-            salesFunnel: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  stage: { type: Type.STRING },
-                  action: { type: Type.STRING },
-                  kpi: { type: Type.STRING },
-                },
-              },
-            },
-            retentionStrategy: { type: Type.STRING },
-            marketingAutomations: { type: Type.ARRAY, items: { type: Type.STRING } },
-            kpis: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  name: { type: Type.STRING },
-                  targetHypothesis: { type: Type.STRING },
-                  measurementTool: { type: Type.STRING },
-                },
-              },
-            },
-            disclaimer: { type: Type.STRING },
-          },
-        },
-      });
-
-      const parsed = parseJsonSafe<Record<string, unknown>>(aiRes.text, 'Réponse marketing vide');
-      res.json({
-        ...parsed,
-        generatedBy: 'gemini_ai',
-        generatedAt: new Date().toISOString(),
-      });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Erreur fournisseur IA';
-      res.status(502).json({ error: `Erreur lors de la génération marketing: ${message}` });
-    }
-  });
-
-  // =========================================================================
-  // AI APP BUILDER HUB — Endpoints sécurisés (propriétaire authentifié uniquement)
-  // =========================================================================
 
   function isPrivateIpAddress(ip: string): boolean {
     const cleanIp = ip.replace(/^::ffff:/i, '');
@@ -1175,6 +425,1208 @@ Données du projet: ${JSON.stringify({
 
     return { allowed: true, url: parsed };
   }
+
+  async function resolveSafeCustomBaseUrl(raw: unknown): Promise<string | undefined> {
+    if (typeof raw !== 'string' || !raw.trim()) return undefined;
+    const validation = await validatePublicOutboundUrl(raw.trim());
+    if (!validation.allowed) {
+      throw new AiProviderError({
+        message: `Endpoint personnalisé refusé : ${validation.reason}`,
+        httpStatus: 400,
+        errorCode: 'INVALID_CUSTOM_ENDPOINT',
+        providerId: 'openai_compatible',
+        model: 'custom',
+      });
+    }
+    return validation.url.origin;
+  }
+
+  function sendAiErrorResponse(res: Response, err: unknown, fallbackPrefix: string): void {
+    if (err instanceof AiProviderError) {
+      res.status(err.httpStatus).json({
+        error: err.message,
+        errorCode: err.errorCode,
+        httpStatus: err.httpStatus,
+        providerTried: err.providerId,
+        modelTried: err.model,
+      });
+      return;
+    }
+    const msg = sanitizeDiagnosticMessage(err instanceof Error ? err.message : 'Erreur fournisseur IA');
+    res.status(502).json({
+      error: `${fallbackPrefix} : ${msg}`,
+      errorCode: 'PROVIDER_ERROR',
+      httpStatus: 502,
+    });
+  }
+
+  // Sonde de disponibilité (Render / hébergement Node.js, aucune donnée sensible exposée)
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      status: 'up',
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  // Protection anti-force brute sur les tentatives de connexion
+  app.post('/api/auth/login-guard', (req: Request, res: Response) => {
+    const ip = getClientIp(req);
+    const action = typeof req.body?.action === 'string' ? req.body.action : 'status';
+
+    if (action === 'failure') {
+      const state = recordFailedLoginAttempt(ip);
+      if (state.locked) {
+        res.setHeader('Retry-After', String(state.retryAfterSeconds));
+        res.status(429).json(state);
+        return;
+      }
+      res.json(state);
+      return;
+    }
+
+    const state = getLoginBucketState(ip);
+    if (state.locked) {
+      res.setHeader('Retry-After', String(state.retryAfterSeconds));
+      res.status(429).json(state);
+      return;
+    }
+    res.json(state);
+  });
+
+  // Vérification de session et configuration IA (supporte le mode accès libre temporaire)
+  app.get('/api/auth/session', requireOwnerAuth, (req: AuthenticatedRequest, res: Response) => {
+    loginAttemptBuckets.delete(getClientIp(req));
+    const primaryProvider = aiRegistry.get();
+    res.json({
+      ok: true,
+      authorized: true,
+      openAccessMode: Boolean(req.isOpenAccessSession),
+      uid: req.ownerToken?.uid || 'local_owner',
+      email: req.ownerToken?.email || AUTHORIZED_OWNER_EMAIL,
+      emailVerified: Boolean(req.ownerToken?.email_verified ?? req.isOpenAccessSession),
+      aiConfigured: primaryProvider.isConfigured(),
+      provider: primaryProvider.id,
+      model: primaryProvider.defaultModel,
+      providers: aiRegistry.listSummaries(),
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  // Découverte réelle des modèles Gemini disponibles pour la clé configurée + compatibilité Interactions API
+  app.get('/api/ai/models', requireOwnerAuth, async (_req: Request, res: Response) => {
+    const geminiDiscovery = await discoverAvailableGeminiModels();
+    res.json({
+      ok: true,
+      providers: aiRegistry.listSummaries(),
+      gemini: geminiDiscovery,
+      checkedAt: new Date().toISOString(),
+    });
+  });
+
+  // Journaux & état global du moteur IA (aucun secret ou clé en clair)
+  app.get('/api/ai/diagnostics', requireOwnerAuth, (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      providers: aiRegistry.listSummaries(),
+      logs: getAiDiagnosticLogs(50),
+      checkedAt: new Date().toISOString(),
+    });
+  });
+
+  app.get('/api/ai/logs', requireOwnerAuth, (req: Request, res: Response) => {
+    const rawLimit = Number(req.query?.limit || 40);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(rawLimit, 80)) : 40;
+    res.json({
+      ok: true,
+      logs: getAiDiagnosticLogs(limit),
+      checkedAt: new Date().toISOString(),
+    });
+  });
+
+  // Test diagnostic réel d'un fournisseur / modèle avec prompt personnalisé
+  app.post('/api/ai/diagnose', requireOwnerAuth, aiRateLimiter, async (req: Request, res: Response) => {
+    const started = Date.now();
+    const providerId = sanitizeText(req.body?.providerId || 'google_gemini', 60).trim();
+    const model = sanitizeText(req.body?.model, 100).trim();
+    const baseUrl = sanitizeText(req.body?.baseUrl, 300).trim();
+    const customPrompt = sanitizeText(req.body?.customPrompt, 500).trim();
+    const runLiveProbe = req.body?.runLiveProbe !== false;
+
+    try {
+      const result = await executeProviderConnectionTest({
+        providerId,
+        model: model || undefined,
+        baseUrl: baseUrl || undefined,
+        runLiveProbe,
+        customPrompt: customPrompt || undefined,
+        validatePublicOutboundUrl,
+      });
+      const latencyMs = typeof result.latencyMs === 'number' ? result.latencyMs : Date.now() - started;
+      recordAiDiagnosticLog({
+        route: '/api/ai/diagnose',
+        executionMode: 'strict_imposed',
+        providerSelected: providerId,
+        modelSelected: model || String(result.testedModel || 'default'),
+        providerUsed: providerId,
+        modelUsed: String(result.testedModel || model || 'default'),
+        fallbackUsed: false,
+        success: Boolean(result.reachable),
+        httpStatus: typeof result.httpStatus === 'number' ? result.httpStatus : result.reachable ? 200 : 502,
+        errorCode: typeof result.errorCode === 'string' ? result.errorCode : undefined,
+        message: String(result.message || 'Test diagnostic terminé.'),
+        durationMs: latencyMs,
+      });
+      res.json(result);
+    } catch (err) {
+      const durationMs = Date.now() - started;
+      const typed = classifyAiError(err, providerId, model || 'default');
+      recordAiDiagnosticLog({
+        route: '/api/ai/diagnose',
+        executionMode: 'strict_imposed',
+        providerSelected: providerId,
+        modelSelected: model || 'default',
+        providerUsed: providerId,
+        modelUsed: model || 'default',
+        fallbackUsed: false,
+        success: false,
+        httpStatus: typed.httpStatus,
+        errorCode: typed.errorCode,
+        message: typed.message,
+        durationMs,
+      });
+      res.status(typed.httpStatus).json({
+        ok: false,
+        reachable: false,
+        httpStatus: typed.httpStatus,
+        errorCode: typed.errorCode,
+        message: typed.message,
+      });
+    }
+  });
+
+  // Streaming SSE unifié des réponses IA (générateur de prompts / diagnostics temps réel)
+  app.post('/api/ai/stream', requireOwnerAuth, aiRateLimiter, async (req: Request, res: Response) => {
+    const executionMode = normalizeExecutionMode(req.body?.executionMode);
+    const providerId = sanitizeText(req.body?.providerId || 'google_gemini', 60);
+    const model = typeof req.body?.model === 'string' ? sanitizeText(req.body.model, 100).trim() : undefined;
+    const contents = sanitizeText(req.body?.contents, 40000);
+    const systemInstruction = sanitizeText(req.body?.systemInstruction, 4000) || undefined;
+
+    if (!contents.trim()) {
+      res.status(400).json({ error: 'Le contenu du prompt à diffuser est vide.' });
+      return;
+    }
+
+    let customBaseUrl: string | undefined;
+    try {
+      customBaseUrl = await resolveSafeCustomBaseUrl(req.body?.customBaseUrl);
+    } catch (err) {
+      sendAiErrorResponse(res, err, 'Endpoint personnalisé invalide');
+      return;
+    }
+
+    if (executionMode === 'local') {
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.write(`data: ${JSON.stringify({ done: true, useLocalDeterministic: true })}\n\n`);
+      res.end();
+      return;
+    }
+
+    const adapter = aiRegistry.get(providerId);
+    const targetModel = model || adapter.defaultModel;
+
+    if (executionMode === 'strict_imposed' && !adapter.isConfigured()) {
+      const err = new AiProviderError({
+        message: `Mode fournisseur imposé actif : le fournisseur « ${adapter.label} » n’a aucune clé API valide configurée côté serveur.`,
+        httpStatus: 503,
+        errorCode: 'PROVIDER_NOT_CONFIGURED',
+        providerId: adapter.id,
+        model: targetModel,
+      });
+      recordAiDiagnosticLog({
+        route: '/api/ai/stream',
+        executionMode,
+        providerSelected: adapter.id,
+        modelSelected: targetModel,
+        providerUsed: adapter.id,
+        modelUsed: targetModel,
+        fallbackUsed: false,
+        success: false,
+        httpStatus: err.httpStatus,
+        errorCode: err.errorCode,
+        message: err.message,
+        durationMs: 0,
+      });
+      sendAiErrorResponse(res, err, 'Fournisseur non configuré');
+      return;
+    }
+
+    const candidate = adapter.isConfigured()
+      ? adapter
+      : executionMode === 'auto'
+      ? aiRegistry.getAll().find((p) => p.isConfigured())
+      : undefined;
+
+    if (!candidate) {
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.write(
+        `data: ${JSON.stringify({
+          done: true,
+          useLocalDeterministic: true,
+          meta: {
+            executionMode,
+            providerSelected: adapter.id,
+            modelSelected: targetModel,
+            providerUsed: 'local_deterministic',
+            modelUsed: 'offline_engine',
+            fallbackUsed: true,
+            fallbackReason: 'Aucun fournisseur IA configuré ; repli local notifié.',
+          },
+        })}\n\n`
+      );
+      res.end();
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+
+    const started = Date.now();
+    const modelForCandidate = candidate.id === adapter.id ? targetModel : candidate.defaultModel;
+    const fallbackUsed = candidate.id !== adapter.id;
+    const fallbackReason = fallbackUsed
+      ? `${adapter.label} non configuré ; diffusion via ${candidate.label} (${modelForCandidate}).`
+      : undefined;
+
+    try {
+      let modelUsed = modelForCandidate;
+      if (candidate.generateStream) {
+        const gen = candidate.generateStream({
+          contents,
+          model: modelForCandidate,
+          systemInstruction,
+          customBaseUrl,
+        });
+        while (true) {
+          const step = await gen.next();
+          if (step.done) {
+            if (step.value?.modelUsed) modelUsed = step.value.modelUsed;
+            break;
+          }
+          if (step.value) {
+            res.write(`data: ${JSON.stringify({ chunk: step.value })}\n\n`);
+          }
+        }
+      } else {
+        const result = await candidate.generate({
+          contents,
+          model: modelForCandidate,
+          systemInstruction,
+          customBaseUrl,
+        });
+        modelUsed = result.modelUsed;
+        if (result.text) {
+          res.write(`data: ${JSON.stringify({ chunk: result.text })}\n\n`);
+        }
+      }
+
+      const durationMs = Date.now() - started;
+      const meta = {
+        executionMode,
+        providerSelected: adapter.id,
+        modelSelected: targetModel,
+        providerUsed: candidate.id,
+        modelUsed,
+        fallbackUsed,
+        fallbackReason,
+        durationMs,
+      };
+      recordAiDiagnosticLog({
+        route: '/api/ai/stream',
+        ...meta,
+        success: true,
+        httpStatus: 200,
+        message: `Flux SSE terminé via ${candidate.label} (${modelUsed}) en ${durationMs} ms.`,
+      });
+      res.write(`data: ${JSON.stringify({ done: true, meta })}\n\n`);
+      res.end();
+    } catch (err) {
+      const typed = classifyAiError(err, candidate.id, modelForCandidate);
+      recordAiDiagnosticLog({
+        route: '/api/ai/stream',
+        executionMode,
+        providerSelected: adapter.id,
+        modelSelected: targetModel,
+        providerUsed: candidate.id,
+        modelUsed: modelForCandidate,
+        fallbackUsed,
+        fallbackReason,
+        success: false,
+        httpStatus: typed.httpStatus,
+        errorCode: typed.errorCode,
+        message: typed.message,
+        durationMs: Date.now() - started,
+      });
+      res.write(
+        `data: ${JSON.stringify({
+          error: typed.message,
+          errorCode: typed.errorCode,
+          httpStatus: typed.httpStatus,
+          providerTried: typed.providerId,
+          modelTried: typed.model,
+        })}\n\n`
+      );
+      res.end();
+    }
+  });
+
+  // 1. Analyse et structuration du fonctionnement libre (Module 2 - Étape D)
+  app.post('/api/ai/analyze-workflow', requireOwnerAuth, aiRateLimiter, async (req: Request, res: Response) => {
+    try {
+      const { projectIdentity, projectTypes, selectedFeatures, workflowDescription } = req.body ?? {};
+      const desc = sanitizeText(workflowDescription, 15000);
+      if (!desc.trim()) {
+        res.status(400).json({ error: "Veuillez décrire le fonctionnement souhaité avant de lancer l'analyse." });
+        return;
+      }
+
+      const executionMode = normalizeExecutionMode(req.body?.executionMode);
+      const customBaseUrl = await resolveSafeCustomBaseUrl(req.body?.customBaseUrl);
+      const model = typeof req.body?.model === 'string' ? req.body.model : undefined;
+
+      const outcome = await executeAiWithMode({
+        route: '/api/ai/analyze-workflow',
+        executionMode,
+        providerId: req.body?.providerId,
+        model,
+        request: {
+          model,
+          customBaseUrl,
+          useInteractionsApi: Boolean(req.body?.useInteractionsApi),
+          contents: `Analyse ce projet numérique et transforme l'explication libre en processus métiers structurés.
+Identité du projet: ${JSON.stringify(projectIdentity ?? {})}
+Types de sites/logiciels: ${JSON.stringify(projectTypes ?? [])}
+Fonctionnalités déjà cochées: ${JSON.stringify(selectedFeatures ?? [])}
+Description libre du fonctionnement:
+${desc}
+
+Réponds uniquement en JSON valide selon le schéma demandé, en français professionnel.`,
+          systemInstruction:
+            "Tu es un architecte logiciel senior et analyste métier. Transforme les descriptions utilisateurs en processus métiers rigoureux, identifie les entités de données, les points d'intégration et détecte les fonctionnalités critiques manquantes sans rien inventer de farfelu.",
+          thinkingLevel: ThinkingLevel.MEDIUM,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              processes: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    id: { type: Type.STRING },
+                    title: { type: Type.STRING },
+                    actor: { type: Type.STRING },
+                    trigger: { type: Type.STRING },
+                    steps: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    outputs: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  },
+                },
+              },
+              missingFeaturesDetected: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    featureName: { type: Type.STRING },
+                    reason: { type: Type.STRING },
+                    recommendedFeatureId: { type: Type.STRING },
+                  },
+                },
+              },
+              dataEntitiesDetected: { type: Type.ARRAY, items: { type: Type.STRING } },
+              integrationPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
+            },
+          },
+        },
+      });
+
+      if (outcome.useLocalDeterministic) {
+        res.json({
+          useLocalDeterministic: true,
+          aiMeta: outcome.meta,
+          generatedAt: new Date().toISOString(),
+        });
+        return;
+      }
+
+      const parsed = parseJsonSafe<Record<string, unknown>>(
+        outcome.result.text,
+        "Réponse IA vide lors de l'analyse de fonctionnement."
+      );
+      res.json({
+        ...parsed,
+        generatedBy: outcome.meta.providerUsed,
+        modelUsed: outcome.meta.modelUsed,
+        aiMeta: outcome.meta,
+        generatedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      sendAiErrorResponse(res, err, "Erreur lors de l'analyse IA");
+    }
+  });
+
+  // 2. Suggestion de fonctionnalités complémentaires (Module 2 - Étape C & F)
+  app.post('/api/ai/suggest-features', requireOwnerAuth, aiRateLimiter, async (req: Request, res: Response) => {
+    try {
+      const { framingData, availableFeatures } = req.body ?? {};
+      const executionMode = normalizeExecutionMode(req.body?.executionMode);
+      const customBaseUrl = await resolveSafeCustomBaseUrl(req.body?.customBaseUrl);
+      const model = typeof req.body?.model === 'string' ? req.body.model : undefined;
+
+      const outcome = await executeAiWithMode({
+        route: '/api/ai/suggest-features',
+        executionMode,
+        providerId: req.body?.providerId,
+        model,
+        request: {
+          model,
+          customBaseUrl,
+          contents: `En fonction du cadrage suivant, suggère 5 à 8 fonctionnalités complémentaires pertinentes parmi les fonctionnalités disponibles ou sous forme de modules personnalisés.
+Projet: ${JSON.stringify(framingData?.identity ?? {})}
+Besoins techniques & volume: ${JSON.stringify(framingData?.technicalNeeds ?? {})}
+Types: ${JSON.stringify(framingData?.projectTypes ?? [])}
+Fonctionnalités déjà sélectionnées: ${JSON.stringify(framingData?.selectedFeatures ?? [])}
+Catalogue disponible (IDs et noms): ${JSON.stringify((availableFeatures ?? []).slice(0, 60))}`,
+          systemInstruction:
+            "Tu es un chef de produit senior. Suggère uniquement des fonctionnalités à forte valeur métier adaptées au niveau d'ambition et au modèle économique du projet, en français.",
+          thinkingLevel: ThinkingLevel.LOW,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              suggestions: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    featureId: { type: Type.STRING },
+                    name: { type: Type.STRING },
+                    priority: { type: Type.STRING },
+                    rationale: { type: Type.STRING },
+                  },
+                },
+              },
+            },
+          },
+        },
+      });
+
+      if (outcome.useLocalDeterministic) {
+        res.json({
+          suggestions: [],
+          useLocalDeterministic: true,
+          aiMeta: outcome.meta,
+        });
+        return;
+      }
+
+      const parsed = parseJsonSafe<Record<string, unknown>>(outcome.result.text, 'Réponse IA vide');
+      res.json({
+        ...parsed,
+        aiMeta: outcome.meta,
+      });
+    } catch (err) {
+      sendAiErrorResponse(res, err, 'Erreur lors de la suggestion IA');
+    }
+  });
+
+  // 3. Architecture intelligente & Recommandations enrichies (3 niveaux + 10 critères complets)
+  app.post('/api/ai/architecture-and-stack', requireOwnerAuth, aiRateLimiter, async (req: Request, res: Response) => {
+    try {
+      const { framingData, catalogTools, adminRules } = req.body ?? {};
+      const pref = String(framingData?.budget?.globalPreference || 'freemium');
+      const maxMonthly = Number(framingData?.budget?.maxMonthlyBudget ?? 0);
+      const isFreePref = ['gratuit_uniquement', 'moins_cher_possible', 'open_source_uniquement'].includes(pref) || maxMonthly === 0;
+      const executionMode = normalizeExecutionMode(req.body?.executionMode);
+      const customBaseUrl = await resolveSafeCustomBaseUrl(req.body?.customBaseUrl);
+      const model = typeof req.body?.model === 'string' ? req.body.model : undefined;
+
+      const outcome = await executeAiWithMode({
+        route: '/api/ai/architecture-and-stack',
+        executionMode,
+        providerId: req.body?.providerId,
+        model,
+        request: {
+          model,
+          customBaseUrl,
+          contents: `Conçois l'architecture logicielle et les 3 propositions technologiques (economique, equilibree, professionnelle) pour ce projet.
+CRITÈRES D'ANALYSE OBLIGATOIRES :
+- Type et catégorie du projet, fonctionnalités demandées.
+- Nombre d'utilisateurs estimé, besoins de stockage et traitement, automatisations, intégrations externes, sécurité, contraintes géographiques, budget disponible (${maxMonthly} ${framingData?.budget?.currency ?? 'EUR'}/mois), préférence (${pref}) et potentiel d'évolution.
+- RÈGLES IMPÉRATIVES :
+  1. Ne recommande PAS systématiquement des architectures complexes : un simple site vitrine/portfolio/landing sans compte ni paiement doit rester léger (JAMstack / statique + formulaire email, sans base relationnelle superflue ni CRM).
+  2. ${isFreePref ? "L'utilisateur privilégie le GRATUIT / BUDGET MINIMAL : la proposition 'economique' doit privilégier uniquement des paliers gratuits permanents ou open source SANS carte bancaire requise." : "Propose 3 niveaux cohérents avec le cadrage."}
+  3. TRANSPARENCE TARIFAIRE STRICTE : ne présente JAMAIS un essai temporaire (ex. crédits Railway limités dans le temps, AWS Free Tier 12 mois) comme un forfait gratuit permanent. Si un outil exige une carte bancaire à l'inscription (ex. Railway, Amazon S3, Cloudflare R2), signale-le explicitement dans budgetWarnings et limits.
+  4. Pour CHAQUE composition (economique, equilibree, professionnelle), fournis obligatoirement : architectureStyle, componentRoles (rôle de chaque composant), pros, cons, compatibilitySummary, technicalDependencies, implementationDifficulty (Débutant/Intermédiaire/Avancé), initialEstimatedCost, recurringEstimatedCost, limits, alternatives et budgetWarnings.
+  5. N'invente pas de prix exacts non vérifiés : présente les coûts comme des estimations à confirmer.
+  6. Utilise en priorité les IDs d'outils du catalogue fourni.
+${adminRules && adminRules.length > 0 ? `\nRÈGLES ET RÉFÉRENTIELS ADMIN ACTIFS : ${JSON.stringify(adminRules)}` : ''}
+
+Données de cadrage: ${JSON.stringify(framingData ?? {})}
+Outils disponibles (résumé): ${JSON.stringify((catalogTools ?? []).slice(0, 90))}`,
+          systemInstruction:
+            'Tu es un architecte cloud et logiciel principal. Produis une analyse architecturale rigoureuse, proportionnée, honnête sur les coûts, les cartes bancaires requises et les essais temporaires, et complète sur les 3 paliers demandés.',
+          thinkingLevel: ThinkingLevel.HIGH,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              recommendedPatternId: { type: Type.STRING },
+              recommendedPatternName: { type: Type.STRING },
+              rationale: { type: Type.STRING },
+              alternatives: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    patternId: { type: Type.STRING },
+                    patternName: { type: Type.STRING },
+                    tradeoff: { type: Type.STRING },
+                  },
+                },
+              },
+              components: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    layer: { type: Type.STRING },
+                    responsibility: { type: Type.STRING },
+                    recommendedTool: { type: Type.STRING },
+                  },
+                },
+              },
+              dependencies: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    from: { type: Type.STRING },
+                    to: { type: Type.STRING },
+                    protocol: { type: Type.STRING },
+                  },
+                },
+              },
+              databaseDesign: {
+                type: Type.OBJECT,
+                properties: {
+                  engine: { type: Type.STRING },
+                  tables: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        name: { type: Type.STRING },
+                        fields: { type: Type.ARRAY, items: { type: Type.STRING } },
+                        relations: { type: Type.ARRAY, items: { type: Type.STRING } },
+                      },
+                    },
+                  },
+                },
+              },
+              storageSolution: { type: Type.STRING },
+              hostingSolution: { type: Type.STRING },
+              apiNeeds: { type: Type.ARRAY, items: { type: Type.STRING } },
+              automationsNeeded: { type: Type.ARRAY, items: { type: Type.STRING } },
+              securityMeasures: { type: Type.ARRAY, items: { type: Type.STRING } },
+              maintenanceAndBackup: { type: Type.STRING },
+              compositions: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    tier: { type: Type.STRING },
+                    label: { type: Type.STRING },
+                    description: { type: Type.STRING },
+                    architectureStyle: { type: Type.STRING },
+                    estimatedMonthlyRange: { type: Type.STRING },
+                    initialEstimatedCost: { type: Type.STRING },
+                    recurringEstimatedCost: { type: Type.STRING },
+                    implementationDifficulty: { type: Type.STRING },
+                    compatibilitySummary: { type: Type.STRING },
+                    technicalDependencies: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    pros: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    cons: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    limits: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    alternatives: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    budgetWarnings: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    componentRoles: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          component: { type: Type.STRING },
+                          tool: { type: Type.STRING },
+                          role: { type: Type.STRING },
+                        },
+                      },
+                    },
+                    toolsList: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          category: { type: Type.STRING },
+                          toolId: { type: Type.STRING },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      });
+
+      if (outcome.useLocalDeterministic) {
+        res.json({
+          useLocalDeterministic: true,
+          aiMeta: outcome.meta,
+          generatedAt: new Date().toISOString(),
+        });
+        return;
+      }
+
+      const rawParsed = parseJsonSafe<{
+        compositions?: Array<{
+          tier: string;
+          label: string;
+          description: string;
+          architectureStyle?: string;
+          estimatedMonthlyRange: string;
+          initialEstimatedCost?: string;
+          recurringEstimatedCost?: string;
+          implementationDifficulty?: 'Débutant' | 'Intermédiaire' | 'Avancé';
+          compatibilitySummary?: string;
+          technicalDependencies?: string[];
+          pros?: string[];
+          cons?: string[];
+          limits?: string[];
+          alternatives?: string[];
+          budgetWarnings: string[];
+          componentRoles?: { component: string; tool: string; role: string }[];
+          toolsList?: Array<{ category: string; toolId: string }>;
+        }>;
+        [key: string]: unknown;
+      }>(outcome.result.text, 'Réponse IA architecture vide');
+
+      const compositions = (rawParsed.compositions ?? []).map((comp) => {
+        const toolsByCategory: Record<string, string> = {};
+        for (const item of comp.toolsList ?? []) {
+          if (item.category && item.toolId) {
+            toolsByCategory[item.category] = item.toolId;
+          }
+        }
+        return {
+          tier: comp.tier,
+          label: comp.label,
+          description: comp.description,
+          architectureStyle: comp.architectureStyle || '',
+          estimatedMonthlyRange: comp.estimatedMonthlyRange,
+          initialEstimatedCost: comp.initialEstimatedCost || 'À confirmer',
+          recurringEstimatedCost: comp.recurringEstimatedCost || comp.estimatedMonthlyRange,
+          implementationDifficulty: comp.implementationDifficulty || 'Intermédiaire',
+          compatibilitySummary: comp.compatibilitySummary || '',
+          technicalDependencies: comp.technicalDependencies ?? [],
+          pros: comp.pros ?? [],
+          cons: comp.cons ?? [],
+          limits: comp.limits ?? [],
+          alternatives: comp.alternatives ?? [],
+          budgetWarnings: comp.budgetWarnings ?? [],
+          componentRoles: comp.componentRoles ?? [],
+          toolsByCategory,
+        };
+      });
+
+      res.json({
+        ...rawParsed,
+        compositions,
+        generatedBy: outcome.meta.providerUsed,
+        modelUsed: outcome.meta.modelUsed,
+        aiMeta: outcome.meta,
+        generatedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      sendAiErrorResponse(res, err, "Erreur lors de la génération d'architecture");
+    }
+  });
+
+  // 4. Générateur A : Prompt d'Exécution (Format A par défaut) ou Document Technique 23 sections (Format B)
+  app.post('/api/ai/generate-prompt', requireOwnerAuth, aiRateLimiter, async (req: Request, res: Response) => {
+    try {
+      const { framingData, architecture, chosenStack, paymentArchitecture, targetAI, adminRulesAndTemplates } = req.body ?? {};
+      const target = sanitizeText(targetAI || 'Google AI Studio', 80);
+      const promptFormat = req.body?.promptFormat === 'technical_spec' ? 'technical_spec' : 'execution';
+      const isExistingContext = Boolean(framingData?.existingProject?.isExisting);
+      const executionMode = normalizeExecutionMode(req.body?.executionMode);
+      const customBaseUrl = await resolveSafeCustomBaseUrl(req.body?.customBaseUrl);
+      const model = typeof req.body?.model === 'string' ? req.body.model : undefined;
+
+      const executionInstruction = `Génère UN PROMPT D'EXÉCUTION DIRECTEMENT EXPLOITABLE (Format A) prêt à être collé tel quel dans l'IA de développement cible : ${target}.
+
+FORMAT OBLIGATOIRE DU PROMPT PRODUIT :
+- Ne produis PAS un article descriptif ni une simple fiche de cadrage : rédige un ORDRE D'EXÉCUTION IMPÉRATIF adressé directement à l'IA développeuse cible.
+- ${isExistingContext ? 'Commence IMPÉRATIVEMENT la première ligne par : "Tu interviens directement sur mon projet existant pour l’analyser, préserver ce qui fonctionne, corriger les anomalies et implémenter les évolutions suivantes."' : 'Commence IMPÉRATIVEMENT par une instruction impérative directe (ex. "Tu construis de bout en bout l’application professionnelle décrite ci-dessous, avec code réel, persistance sécurisée et zéro maquette factice.").'}
+- Utilise des verbes d’action directs : Analyse, Examine, Crée, Modifie, Corrige, Connecte, Configure, Implémente, Vérifie, Teste, Préserve, Intègre, Finalise.
+- Couvre obligatoirement les 13 domaines suivants en consignes opérationnelles concrètes :
+  1. Mission principale et objectif du projet
+  2. Architecture et liste des couches / fichiers à créer ou inspecter
+  3. Règles strictes de préservation (aucune régression, aucune suppression gratuite, aucun doublon)
+  4. Frontend, ergonomie, responsive mobile/Android et interface 100 % français
+  5. Backend, routes API, validation d'entrées et authentification / RBAC côté serveur
+  6. Base de données, schémas, normalisation anti-undefined avant Firestore et règles de sécurité
+  7. Paiements modulaires multi-passerelles sans exposer de secrets ni imposer un fournisseur non voulu (webhooks HMAC vérifiés + idempotence)
+  8. Intégrations externes et variables d'environnement documentées dans .env.example (ZÉRO clé secrète en clair dans le prompt)
+  9. Gestion stricte des erreurs (aucun fallback silencieux trompeur)
+  10. Tests fonctionnels, vérification TypeScript, lint et build
+  11. Critères de validation finale et checklist avant livraison
+- Adapte précisément le ton et les commandes à la plateforme cible (${target}).`;
+
+      const technicalSpecInstruction = `Génère UN DOCUMENT TECHNIQUE COMPLET (Format B — Cahier des charges structuré en 23 sections adaptatives en Markdown) destiné à ${target} :
+1. Identité et rôle de l'IA développeuse
+2. Contexte du projet
+3. Objectif général
+4. Fonctionnalités détaillées
+5. Parcours utilisateur
+6. Interface utilisateur
+7. Espace administrateur
+8. Architecture technique
+9. Technologies recommandées
+10. Structure de la base de données
+11. Relations entre les données
+12. Authentification
+13. Permissions et sécurité
+14. API et intégrations externes
+15. Gestion des fichiers et médias
+16. Automatisations
+17. Sauvegarde et synchronisation
+18. Responsive design
+19. Tests fonctionnels
+20. Gestion des erreurs
+21. Déploiement
+22. Documentation
+23. Critères de validation finale`;
+
+      const outcome = await executeAiWithMode({
+        route: '/api/ai/generate-prompt',
+        executionMode,
+        providerId: req.body?.providerId,
+        model,
+        request: {
+          model,
+          customBaseUrl,
+          useInteractionsApi: Boolean(req.body?.useInteractionsApi),
+          contents: `${promptFormat === 'execution' ? executionInstruction : technicalSpecInstruction}
+
+EXIGENCES CRITIQUES À RESPECTER :
+- Système réellement fonctionnel (zéro maquette factice, zéro bouton sans action).
+- N'invente AUCUNE fonctionnalité ni intégration externe non demandée dans le cadrage.
+- Vérification des permissions/rôles côté serveur ; aucune clé API secrète dans le code navigateur ; documenter les variables dans \`.env.example\`.
+- Signaler explicitement si un service choisi implique un essai temporaire ou une carte bancaire requise ; respecter strictement la préférence budgétaire (gratuit/open source si demandée).
+- N'utiliser aucun modèle IA obsolète (jamais gemini-1.5-*, gemini-2.0-* ni gpt-3.5).
+- Si l'architecture de paiement universelle est activée dans le cadrage, intégrer le moteur modulaire multi-passerelles activées (PayGate.to, Stripe, Mollie, PayPal, Virement, Crypto, NOWPayments USDC Polygon, PayMeGate, OxaPay, Plisio, BTCPay Server), vérification serveur, idempotence webhooks, zéro stockage PAN/CVV.
+${adminRulesAndTemplates && adminRulesAndTemplates.length > 0 ? `\nRÈGLES ET MODÈLES ADMIN À RESPECTER :\n${JSON.stringify(adminRulesAndTemplates)}` : ''}
+
+DONNÉES DU PROJET :
+Cadrage complet : ${JSON.stringify(framingData ?? {})}
+Architecture retenue : ${JSON.stringify(architecture ?? {})}
+Stack retenue : ${JSON.stringify(chosenStack ?? {})}
+Architecture Paiement Universelle (sans secrets) : ${JSON.stringify(paymentArchitecture ?? null)}`,
+          systemInstruction:
+            promptFormat === 'execution'
+              ? `Tu es un directeur technique (CTO). Tu rédiges un PROMPT D'EXÉCUTION IMPÉRATIF en français directement prêt à être collé dans ${target} pour piloter la construction ou l'évolution d'une application réelle sans rien casser ni omettre.`
+              : `Tu es un directeur technique (CTO) expert en cahiers des charges logiciels pour ${target}. Rédige une spécification technique exhaustive en 23 sections Markdown en français.`,
+          thinkingLevel: ThinkingLevel.HIGH,
+        },
+      });
+
+      if (outcome.useLocalDeterministic) {
+        res.json({
+          useLocalDeterministic: true,
+          promptFormat,
+          aiMeta: outcome.meta,
+          generatedAt: new Date().toISOString(),
+        });
+        return;
+      }
+
+      res.json({
+        prompt: outcome.result.text || '',
+        promptFormat,
+        modelUsed: outcome.meta.modelUsed,
+        mode: outcome.meta.providerUsed,
+        aiMeta: outcome.meta,
+        generatedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      sendAiErrorResponse(res, err, 'Erreur lors de la génération du prompt');
+    }
+  });
+
+  // 5. Analyse d'un projet existant (Inventaire strict + Fusion intelligente + Analyse comparative)
+  app.post('/api/ai/analyze-existing-project', requireOwnerAuth, aiRateLimiter, async (req: Request, res: Response) => {
+    try {
+      const { existingProject, framingData, architecture, adminRules } = req.body ?? {};
+      const docsSummary = Array.isArray(existingProject?.uploadedDocuments)
+        ? existingProject.uploadedDocuments.map((d: Record<string, unknown>) => ({
+            name: sanitizeText(d.name, 160),
+            docType: sanitizeText(d.docType, 60),
+            textExtract: sanitizeText(d.textExtract, 4000),
+          }))
+        : [];
+      const executionMode = normalizeExecutionMode(req.body?.executionMode);
+      const customBaseUrl = await resolveSafeCustomBaseUrl(req.body?.customBaseUrl);
+      const model = typeof req.body?.model === 'string' ? req.body.model : undefined;
+
+      const outcome = await executeAiWithMode({
+        route: '/api/ai/analyze-existing-project',
+        executionMode,
+        providerId: req.body?.providerId,
+        model,
+        request: {
+          model,
+          customBaseUrl,
+          contents: `Effectue l'inventaire technique honnête, l'analyse de fusion intelligente et l'analyse comparative d'un PROJET EXISTANT avant la génération du prompt de mise à jour.
+
+RÈGLES D'HONNÊTETÉ ABSOLUES (INTERDICTION D'INVENTER) :
+- Distingue STRICTEMENT :
+  1. confirmedInfo : informations techniquement confirmées par des fichiers ou cahiers des charges fournis.
+  2. userProvidedInfo : informations déclarées par l'utilisateur dans le formulaire.
+  3. observedElements : uniquement ce qui a été fourni textuellement ou via documents joints (si seule une URL est fournie, tu n'as PAS accédé ni inspecté le code source, la base de données ou la configuration interne).
+  4. hypotheses : déductions techniques plausibles mais NON confirmées.
+  5. unknownInfo : zones d'ombre critiques (schéma exact, version dépendances, variables d'env, règles RBAC internes, etc.).
+  6. missingInfoToClarify : questions ou pièces à demander avant modification critique.
+  7. inspectionNotice : rappel explicite que l'URL seule ne permet pas d'inspecter le code source, la base de données ou la configuration serveur interne.
+
+- Produis aussi :
+  - fusion : analyse de fusion entre l'existant, les anciens prompts/documents, les nouvelles demandes et les recommandations du studio (composants réutilisables, bases/services conservés, doublons à éviter, incompatibilités ou contradictions entre anciennes et nouvelles instructions, migrations strictement nécessaires, éléments critiques à préserver : comptes, commandes, fichiers, intégrations, et liste exacte à ajouter / modifier / remplacer).
+  - comparative : avantages/inconvénients de l'architecture existante vs nouvelle architecture, risques de migration, coûts comparés, problèmes de compatibilité, gains attendus, fonctionnalités affectées, stratégie recommandée ('modification_minimale' | 'amelioration_architecture' | 'fusion_intelligente' | 'reconstruction_partielle') et justification finale. Évite toute réécriture totale par défaut.
+
+${adminRules && adminRules.length > 0 ? `RÈGLES ADMIN ACTIVES : ${JSON.stringify(adminRules)}\n` : ''}
+PROJET EXISTANT : ${JSON.stringify({ ...existingProject, uploadedDocuments: docsSummary })}
+CADRAGE CIBLE DU STUDIO : ${JSON.stringify({ identity: framingData?.identity, technicalNeeds: framingData?.technicalNeeds, budget: framingData?.budget })}
+ARCHITECTURE CIBLE DU STUDIO : ${JSON.stringify(architecture ? { recommendedPatternName: architecture.recommendedPatternName, databaseDesign: architecture.databaseDesign, hostingSolution: architecture.hostingSolution } : null)}`,
+          systemInstruction:
+            "Tu es un architecte logiciel principal spécialisé en reprise, audit et évolution non régressive d'applications en production. Ne prétends jamais avoir inspecté un code source ou une base de données sans preuve documentaire fournie.",
+          thinkingLevel: ThinkingLevel.HIGH,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              inventory: {
+                type: Type.OBJECT,
+                properties: {
+                  confirmedInfo: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  userProvidedInfo: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  observedElements: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  hypotheses: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  unknownInfo: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  missingInfoToClarify: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  inspectionNotice: { type: Type.STRING },
+                },
+              },
+              fusion: {
+                type: Type.OBJECT,
+                properties: {
+                  reusableComponents: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  preservedDatabasesAndServices: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  duplicatesDetected: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  incompatibilitiesAndContradictions: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  necessaryMigrationsOnly: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  preservedCriticalAssets: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  elementsToAdd: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  elementsToModify: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  elementsToReplace: { type: Type.ARRAY, items: { type: Type.STRING } },
+                },
+              },
+              comparative: {
+                type: Type.OBJECT,
+                properties: {
+                  existingArchPros: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  existingArchCons: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  newArchPros: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  newArchCons: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  migrationRisks: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  costComparison: { type: Type.STRING },
+                  compatibilityIssues: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  expectedGains: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  affectedFeatures: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  recommendedStrategy: { type: Type.STRING },
+                  finalRecommendationRationale: { type: Type.STRING },
+                },
+              },
+            },
+          },
+        },
+      });
+
+      if (outcome.useLocalDeterministic) {
+        res.json({
+          useLocalDeterministic: true,
+          aiMeta: outcome.meta,
+          generatedAt: new Date().toISOString(),
+        });
+        return;
+      }
+
+      const parsed = parseJsonSafe<Record<string, unknown>>(outcome.result.text, "Réponse vide lors de l'analyse de l'existant.");
+      res.json({
+        ...parsed,
+        generatedBy: outcome.meta.providerUsed,
+        modelUsed: outcome.meta.modelUsed,
+        aiMeta: outcome.meta,
+        generatedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      sendAiErrorResponse(res, err, "Erreur lors de l'analyse du projet existant");
+    }
+  });
+
+  // 6. Générateur B : Prompt de Mise à Jour Non Régressive d'un Projet Existant (Format A d'exécution ou Format B technique)
+  app.post('/api/ai/generate-update-prompt', requireOwnerAuth, aiRateLimiter, async (req: Request, res: Response) => {
+    try {
+      const { existingProject, analysis, architecture, targetAI, strategy, adminRulesAndTemplates } = req.body ?? {};
+      const target = sanitizeText(targetAI || 'Google AI Studio', 80);
+      const promptFormat = req.body?.promptFormat === 'technical_spec' ? 'technical_spec' : 'execution';
+      const rawStrategy = sanitizeText(strategy || existingProject?.selectedStrategy || 'fusion_intelligente', 40);
+      const strategyMap: Record<string, string> = {
+        conserver: 'modification_minimale',
+        modification_minimale: 'modification_minimale',
+        comparative: 'amelioration_architecture',
+        amelioration_architecture: 'amelioration_architecture',
+        fusion: 'fusion_intelligente',
+        fusion_intelligente: 'fusion_intelligente',
+        nouvelle: 'reconstruction_partielle',
+        reconstruction_partielle: 'reconstruction_partielle',
+      };
+      const chosenStrategy = strategyMap[rawStrategy] || 'fusion_intelligente';
+
+      const docsSummary = Array.isArray(existingProject?.uploadedDocuments)
+        ? existingProject.uploadedDocuments.map((d: Record<string, unknown>) => ({
+            name: sanitizeText(d.name, 160),
+            docType: sanitizeText(d.docType, 60),
+            textExtract: sanitizeText(d.textExtract, 5000),
+          }))
+        : [];
+      const executionMode = normalizeExecutionMode(req.body?.executionMode);
+      const customBaseUrl = await resolveSafeCustomBaseUrl(req.body?.customBaseUrl);
+      const model = typeof req.body?.model === 'string' ? req.body.model : undefined;
+
+      const formatHeader =
+        promptFormat === 'execution'
+          ? `FORMAT A — PROMPT D'EXÉCUTION DIRECTEMENT COLLABLE DANS ${target} :
+Commence IMPÉRATIVEMENT la toute première ligne par :
+"Tu interviens directement sur mon projet existant pour l’analyser, préserver ce qui fonctionne, corriger les anomalies et implémenter les évolutions suivantes."
+Rédige ensuite uniquement des consignes impératives exécutables étape par étape (Inspecte, Préserve, Corrige, Implémente, Connecte, Vérifie, Compile, Teste), zéro blabla théorique et zéro secret exposé.`
+          : `FORMAT B — DOCUMENT TECHNIQUE STRUCTURÉ DE REPRISE (${chosenStrategy}) POUR ${target} :`;
+
+      const outcome = await executeAiWithMode({
+        route: '/api/ai/generate-update-prompt',
+        executionMode,
+        providerId: req.body?.providerId,
+        model,
+        request: {
+          model,
+          customBaseUrl,
+          contents: `Génère UN PROMPT DE MISE À JOUR NON RÉGRESSIVE (Générateur B — Projet existant) directement exploitable dans l'IA cible : ${target}.
+${formatHeader}
+Stratégie architecturale retenue : ${chosenStrategy}.
+
+EXIGENCES OBLIGATOIRES À INTÉGRER EXHAUSTIVEMENT DANS LE PROMPT :
+A. INVENTAIRE ET AUDIT PRÉALABLE :
+- Exiger d'inspecter le code source réel (package.json, schémas, routes, config) avant toute modification.
+- Rappeler clairement ce qui est confirmé, ce qui vient de l'utilisateur, ce qui reste inconnu et l'interdiction absolue d'inventer le code source non fourni.
+B. DIRECTIVE DE STRATÉGIE ARCHITECTURALE (${chosenStrategy}) :
+- Si 'modification_minimale' : conserver strictement stack, BDD, tables/relations, APIs, services externes, authentification, rôles, conventions et hébergement. Modifications chirurgicales uniquement.
+- Si 'amelioration_architecture' : maintenir le socle et les données en place tout en modularisant, sécurisant et corrigeant les anomalies après analyse comparative.
+- Si 'fusion_intelligente' : réutiliser les modules sains, conserver données/intégrations, supprimer doublons, résoudre contradictions et appliquer uniquement des migrations additives.
+- Si 'reconstruction_partielle' : refondre UNIQUEMENT un sous-système défaillant identifié (jamais de réécriture totale par défaut) avec sauvegarde intégrale, migration rétrocompatible progressive, adaptateurs sans coupure, tests complets et rollback immédiat.
+C. LES 12 RÈGLES DE PROTECTION OBLIGATOIRES :
+${UPDATE_SAFEGUARD_RULES.map((r, i) => `${i + 1}. ${r}`).join('\n')}
+D. PLAN DE MIGRATION ADDITIVE, SAUVEGARDE ET RETOUR ARRIÈRE (ROLLBACK) + PROTOCOLE EN 10 ÉTAPES :
+${UPDATE_EXECUTION_PROTOCOL.join('\n')}
+
+${adminRulesAndTemplates && adminRulesAndTemplates.length > 0 ? `RÈGLES & TEMPLATES ADMIN :\n${JSON.stringify(adminRulesAndTemplates)}\n` : ''}
+DONNÉES DU PROJET EXISTANT : ${JSON.stringify({ ...existingProject, uploadedDocuments: docsSummary })}
+ANALYSE & INVENTAIRE : ${JSON.stringify(analysis ?? {})}
+ARCHITECTURE CIBLE ÉVENTUELLE : ${JSON.stringify(architecture ? { recommendedPatternName: architecture.recommendedPatternName, databaseDesign: architecture.databaseDesign, hostingSolution: architecture.hostingSolution } : null)}`,
+          systemInstruction:
+            "Tu es un architecte logiciel principal expert en évolution de systèmes en production sans régression. Rédige un prompt de mise à jour ultra-précis en français, adapté à l'IA cible, immédiatement exécutable sans altérer l'existant fonctionnel.",
+          thinkingLevel: ThinkingLevel.HIGH,
+        },
+      });
+
+      if (outcome.useLocalDeterministic) {
+        res.json({
+          useLocalDeterministic: true,
+          promptFormat,
+          aiMeta: outcome.meta,
+          generatedAt: new Date().toISOString(),
+        });
+        return;
+      }
+
+      res.json({
+        prompt: outcome.result.text || '',
+        promptFormat,
+        modelUsed: outcome.meta.modelUsed,
+        mode: outcome.meta.providerUsed,
+        aiMeta: outcome.meta,
+        generatedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      sendAiErrorResponse(res, err, 'Erreur lors de la génération du prompt de mise à jour');
+    }
+  });
+
+  // 7. Générateur de Stratégie SEO, Marketing et Rentabilisation (Module 7)
+  app.post('/api/ai/generate-marketing', requireOwnerAuth, aiRateLimiter, async (req: Request, res: Response) => {
+    try {
+      const { framingData } = req.body ?? {};
+      const executionMode = normalizeExecutionMode(req.body?.executionMode);
+      const customBaseUrl = await resolveSafeCustomBaseUrl(req.body?.customBaseUrl);
+      const model = typeof req.body?.model === 'string' ? req.body.model : undefined;
+
+      const outcome = await executeAiWithMode({
+        route: '/api/ai/generate-marketing',
+        executionMode,
+        providerId: req.body?.providerId,
+        model,
+        request: {
+          model,
+          customBaseUrl,
+          contents: `Génère une stratégie SEO, marketing digital et rentabilisation complète en 17 points adaptée à ce projet et à son budget publicitaire.
+RÈGLES IMPÉRATIVES:
+- Si le budget publicitaire mensuel est nul ou très limité, privilégie le SEO, le contenu organique, les partenariats et les canaux gratuits.
+- Ne garantis JAMAIS un nombre exact de ventes ou de prospects : présente toutes les estimations comme des hypothèses à valider.
+
+Données du projet: ${JSON.stringify({
+            identity: framingData?.identity,
+            projectTypes: framingData?.projectTypes,
+            marketing: framingData?.marketing,
+          })}`,
+          systemInstruction:
+            'Tu es un expert en acquisition, SEO et croissance SaaS/E-commerce. Réponds uniquement en JSON valide en français, avec pragmatisme et rigueur.',
+          thinkingLevel: ThinkingLevel.MEDIUM,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              marketAnalysis: { type: Type.STRING },
+              targetAudienceProfile: { type: Type.STRING },
+              commercialPositioning: { type: Type.STRING },
+              valueProposition: { type: Type.STRING },
+              seoStrategy: { type: Type.STRING },
+              keywords: {
+                type: Type.OBJECT,
+                properties: {
+                  primary: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  secondary: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  longTail: { type: Type.ARRAY, items: { type: Type.STRING } },
+                },
+              },
+              contentStrategy: { type: Type.STRING },
+              socialMediaStrategy: { type: Type.STRING },
+              advertisingStrategy: { type: Type.STRING },
+              editorialCalendar: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    week: { type: Type.STRING },
+                    theme: { type: Type.STRING },
+                    channels: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    deliverable: { type: Type.STRING },
+                  },
+                },
+              },
+              campaignPlan: { type: Type.STRING },
+              budgetAllocation: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    channel: { type: Type.STRING },
+                    sharePercent: { type: Type.INTEGER },
+                    estimatedAmount: { type: Type.STRING },
+                    hypothesisNote: { type: Type.STRING },
+                  },
+                },
+              },
+              conversionPages: { type: Type.ARRAY, items: { type: Type.STRING } },
+              salesFunnel: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    stage: { type: Type.STRING },
+                    action: { type: Type.STRING },
+                    kpi: { type: Type.STRING },
+                  },
+                },
+              },
+              retentionStrategy: { type: Type.STRING },
+              marketingAutomations: { type: Type.ARRAY, items: { type: Type.STRING } },
+              kpis: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    name: { type: Type.STRING },
+                    targetHypothesis: { type: Type.STRING },
+                    measurementTool: { type: Type.STRING },
+                  },
+                },
+              },
+              disclaimer: { type: Type.STRING },
+            },
+          },
+        },
+      });
+
+      if (outcome.useLocalDeterministic) {
+        res.json({
+          useLocalDeterministic: true,
+          aiMeta: outcome.meta,
+          generatedAt: new Date().toISOString(),
+        });
+        return;
+      }
+
+      const parsed = parseJsonSafe<Record<string, unknown>>(outcome.result.text, 'Réponse marketing vide');
+      res.json({
+        ...parsed,
+        generatedBy: outcome.meta.providerUsed,
+        modelUsed: outcome.meta.modelUsed,
+        aiMeta: outcome.meta,
+        generatedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      sendAiErrorResponse(res, err, 'Erreur lors de la génération marketing');
+    }
+  });
+
+  // =========================================================================
+  // AI APP BUILDER HUB — Endpoints sécurisés (propriétaire authentifié uniquement)
+  // =========================================================================
+
+  // Contrôle SSRF centralisé défini plus haut dans createServer()
 
   // Statut des clés fournisseurs IA côté serveur (booléens uniquement, jamais de valeurs secrètes)
   app.get('/api/builder-hub/server-providers', requireOwnerAuth, (_req: Request, res: Response) => {
@@ -1479,7 +1931,12 @@ Données du projet: ${JSON.stringify({
     const ownerUid = req.ownerToken?.uid || '';
     const ownerIdToken = req.ownerIdToken || '';
     if (!ownerUid || !ownerIdToken) {
-      res.status(401).json({ error: 'Authentification propriétaire requise pour migrer le coffre.' });
+      res.json({
+        ok: true,
+        status: 'no_legacy',
+        migratedCount: 0,
+        message: 'Mode accès libre local actif : connectez votre compte Google pour migrer le coffre vers Firestore.',
+      });
       return;
     }
 
@@ -1508,8 +1965,22 @@ Données du projet: ${JSON.stringify({
     const serviceIds = Array.isArray(req.body?.serviceIds)
       ? req.body.serviceIds.filter((s: unknown): s is string => typeof s === 'string').slice(0, 25)
       : [];
-    if (!ownerUid || !ownerIdToken || !projectId) {
+    if (!projectId) {
       res.status(400).json({ error: 'Identifiant de projet requis.' });
+      return;
+    }
+
+    if (!ownerUid || !ownerIdToken) {
+      res.json({
+        ok: true,
+        vault: {
+          ...getVaultStatusInfo(),
+          vaultStorageEnabled: false,
+          message:
+            'Mode accès libre actif : la vérification/test des connecteurs fonctionne en session. Connectez Google (optionnel) pour stocker les clés chiffrées dans Firestore.',
+        },
+        metaByService: {},
+      });
       return;
     }
 
@@ -1550,8 +2021,16 @@ Données du projet: ${JSON.stringify({
     const serviceId = sanitizeText(req.body?.serviceId, 60).trim();
     const rawSecrets = req.body?.secrets;
 
-    if (!ownerUid || !ownerIdToken || !projectId || !serviceId || !rawSecrets || typeof rawSecrets !== 'object') {
+    if (!projectId || !serviceId || !rawSecrets || typeof rawSecrets !== 'object') {
       res.status(400).json({ error: 'Paramètres invalides pour le stockage sécurisé.' });
+      return;
+    }
+
+    if (!ownerUid || !ownerIdToken) {
+      res.status(412).json({
+        error:
+          'Vous utilisez le mode accès libre sans connexion Google : connectez un compte Google dans Paramètres pour activer la persistance chiffrée Firestore.',
+      });
       return;
     }
 
@@ -1606,8 +2085,18 @@ Données du projet: ${JSON.stringify({
       ? req.body.fieldKeys.filter((k: unknown): k is string => typeof k === 'string').slice(0, 20)
       : undefined;
 
-    if (!ownerUid || !ownerIdToken || !projectId || !serviceId) {
+    if (!projectId || !serviceId) {
       res.status(400).json({ error: 'Identifiant de projet et de service requis.' });
+      return;
+    }
+
+    if (!ownerUid || !ownerIdToken) {
+      res.json({
+        ok: true,
+        revokedCount: 0,
+        meta: {},
+        message: 'Session locale réinitialisée (aucun secret Firestore à révoquer sans compte Google).',
+      });
       return;
     }
 
@@ -2225,7 +2714,15 @@ Données du projet: ${JSON.stringify({
     requireOwnerAuth,
     aiRateLimiter,
     validatePublicOutboundUrl,
-    aiRegistry,
+  });
+
+  // ============================================================================
+  // CENTRE PUBLICITÉ ET CROISSANCE — AUDIT URL & STRATÉGIE MULTI-CANAUX
+  // ============================================================================
+  registerGrowthRoutes(app, {
+    requireOwnerAuth,
+    aiRateLimiter,
+    validatePublicOutboundUrl,
   });
 
   // ============================================================================

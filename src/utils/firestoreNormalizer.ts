@@ -1,12 +1,18 @@
 import type {
   AuditorOutputSummary,
   BuilderHubOutput,
+  DeploymentCenterOutput,
   FramingData,
+  GrowthBudgetScenario,
+  GrowthCenterOutput,
+  GrowthPlatformConfig,
   IntegrationCenterOutput,
+  PaymentAdapterConfig,
   PaymentArchitectureOutput,
+  PaymentMethodKind,
   ProjectOutputs,
-  StudioProject,
-} from '../types';
+  ProjectRecord,
+} from '../types/studio';
 
 export function createInitialBuilderHub(): BuilderHubOutput {
   return {
@@ -33,7 +39,190 @@ export function createInitialIntegrationCenter(): IntegrationCenterOutput {
   };
 }
 
+export function createInitialDeploymentCenter(): DeploymentCenterOutput {
+  return {
+    targetPlatform: 'render',
+    productionUrl: '',
+    lastCheckedAt: null,
+    lastCheckReachable: null,
+    lastCheckMessage: '',
+    checklistCompleted: [],
+  };
+}
+
 export function createInitialPaymentArchitecture(): PaymentArchitectureOutput {
+  const adapters: Record<PaymentMethodKind, PaymentAdapterConfig> = {
+    paygate_to: {
+      kind: 'paygate_to',
+      enabled: false,
+      environment: 'sandbox',
+      mode: 'instant_payout_wallet_redirect',
+      currencies: ['USD', 'EUR', 'CAD', 'GBP'],
+      notes: 'PayGate.to — lien de checkout carte sans KYC marchand préalable, reversement USDC Polygon + callback IPN vérifié.',
+      settings: {
+        payoutNetwork: 'polygon_usdc',
+        requireCallbackVerification: true,
+      },
+    },
+    stripe: {
+      kind: 'stripe',
+      enabled: false,
+      environment: 'sandbox',
+      mode: 'checkout_and_payment_intents',
+      currencies: ['EUR', 'USD', 'GBP', 'CAD'],
+      notes: 'Stripe Checkout / PaymentIntents + webhooks HMAC signés (STRIPE_WEBHOOK_SECRET).',
+      settings: {
+        captureMethod: 'automatic',
+        threeDSecureAutomatic: true,
+        webhookIdempotency: true,
+        pciScope: 'SAQ-A (Stripe Elements / Checkout)',
+      },
+    },
+    mollie: {
+      kind: 'mollie',
+      enabled: false,
+      environment: 'sandbox',
+      mode: 'mollie_payments_v2',
+      currencies: ['EUR', 'GBP', 'CHF'],
+      notes: 'Mollie Europe (Cartes, SEPA, Bancontact, iDEAL) — vérification serveur GET /v2/payments/{id} sur webhook.',
+      settings: {
+        serverFetchVerifyRequired: true,
+        supportedLocalMethods: 'Cartes, SEPA, Bancontact, iDEAL',
+      },
+    },
+    paypal: {
+      kind: 'paypal',
+      enabled: false,
+      environment: 'sandbox',
+      mode: 'orders_v2_checkout',
+      currencies: ['EUR', 'USD', 'GBP'],
+      notes: 'PayPal Orders v2 + capture serveur + signature webhook PAYPAL_WEBHOOK_ID.',
+      settings: {
+        enableCardFields: true,
+        webhookVerified: false,
+      },
+    },
+    bank_transfer: {
+      kind: 'bank_transfer',
+      enabled: false,
+      environment: 'sandbox',
+      mode: 'sepa_swift_reference',
+      currencies: ['EUR', 'USD'],
+      notes: 'Virement bancaire SEPA/SWIFT — référence unique par commande, justificatif et validation serveur.',
+      settings: {
+        ibanPlaceholder: '',
+        bicPlaceholder: '',
+        beneficiaryName: '',
+        allowPartialPayments: true,
+        autoOpenBankingHook: false,
+      },
+    },
+    crypto: {
+      kind: 'crypto',
+      enabled: false,
+      environment: 'sandbox',
+      mode: 'direct_merchant_wallet',
+      currencies: ['BTC', 'ETH', 'USDT', 'USDC'],
+      notes: 'Crypto Direct — vérification blockchain serveur obligatoire ; capture d’écran jamais suffisante.',
+      settings: {
+        architecture: 'direct_wallet',
+        btcNetwork: 'bitcoin_mainnet',
+        evmNetwork: 'ethereum_erc20',
+        minConfirmations: 2,
+        gatewayName: 'Direct On-Chain RPC / Explorer',
+      },
+    },
+    nowpayments_polygon: {
+      kind: 'nowpayments_polygon',
+      enabled: false,
+      environment: 'sandbox',
+      mode: 'usdc_polygon_ipn',
+      currencies: ['USDC', 'USDT', 'EUR', 'USD'],
+      notes: 'NOWPayments USDC (Polygon / MATIC) — IPN signé x-nowpayments-sig (HMAC-SHA512) + faible frais réseau.',
+      settings: {
+        payCurrency: 'usdcpolygon',
+        payoutCurrency: 'usdcpolygon',
+        hmacAlgo: 'sha512',
+      },
+    },
+    paymegate: {
+      kind: 'paymegate',
+      enabled: false,
+      environment: 'sandbox',
+      mode: 'hosted_gateway_webhook',
+      currencies: ['USD', 'EUR', 'XOF', 'XAF'],
+      notes: 'PayMeGate — passerelle de paiement hébergée avec callback serveur HMAC.',
+      settings: {
+        serverVerifyRequired: true,
+      },
+    },
+    oxapay: {
+      kind: 'oxapay',
+      enabled: false,
+      environment: 'sandbox',
+      mode: 'merchant_api_hmac',
+      currencies: ['USDT', 'USDC', 'BTC', 'TRX', 'ETH'],
+      notes: 'OxaPay — paiements crypto multi-réseaux avec vérification HMAC-SHA512 du header hmac.',
+      settings: {
+        underPaidCover: 0,
+        lifetimeMinutes: 60,
+      },
+    },
+    plisio: {
+      kind: 'plisio',
+      enabled: false,
+      environment: 'sandbox',
+      mode: 'white_label_invoice',
+      currencies: ['BTC', 'ETH', 'USDT', 'USDC', 'TRX'],
+      notes: 'Plisio — factures crypto avec validation callback verify_hash HMAC-SHA1 côté serveur.',
+      settings: {
+        verifyHashRequired: true,
+      },
+    },
+    btcpay: {
+      kind: 'btcpay',
+      enabled: false,
+      environment: 'sandbox',
+      mode: 'greenfield_self_hosted',
+      currencies: ['BTC', 'LN-BTC', 'USDT'],
+      notes: 'BTCPay Server — souverain, zéro commission intermédiaire, webhook BTCPay-Sig HMAC-SHA256.',
+      settings: {
+        selfHostedRecommended: true,
+        lightningEnabled: true,
+      },
+    },
+    acquiring_card: {
+      kind: 'acquiring_card',
+      enabled: false,
+      environment: 'sandbox',
+      mode: 'hosted_page_acquirer',
+      currencies: ['EUR', 'USD'],
+      notes: 'Banque acquéreuse (Payplug / Adyen / Monext) — page hébergée & 3DS, PCI SAQ-A.',
+      settings: {
+        architecture: 'bank_gateway',
+        providerName: 'Banque acquéreuse / Payplug / Adyen / Monext',
+        threeDSecureRequired: true,
+        pciScope: 'SAQ-A (Hosted / Tokenized)',
+        kycKybRequired: true,
+      },
+    },
+    mobile_money: {
+      kind: 'mobile_money',
+      enabled: false,
+      environment: 'sandbox',
+      mode: 'paystack_fedapay_momo',
+      currencies: ['XOF', 'XAF', 'NGN', 'GHS', 'KES', 'USD'],
+      notes:
+        'Mobile Money (MTN MoMo, Orange Money, Wave, Moov) via FedaPay, Paystack ou Flutterwave + webhooks HMAC.',
+      settings: {
+        gateway: 'fedapay_or_paystack',
+        operators: 'MTN MoMo, Orange Money, Wave, Moov',
+        webhookSignatureHeader: 'x-fedapay-signature / x-paystack-signature',
+        serverVerifyRequired: true,
+      },
+    },
+  };
+
   return {
     enabled: false,
     defaultCurrency: 'EUR',
@@ -42,93 +231,7 @@ export function createInitialPaymentArchitecture(): PaymentArchitectureOutput {
     businessType: 'ecommerce_services',
     requireServerVerification: true,
     webhookIdempotencyEnabled: true,
-    adapters: {
-      paypal: {
-        kind: 'paypal',
-        enabled: false,
-        environment: 'sandbox',
-        mode: 'orders_v2_checkout',
-        currencies: ['EUR', 'USD'],
-        notes: 'PayPal Orders v2 + capture serveur + webhooks vérifiés.',
-        settings: {
-          enableCardFields: true,
-          webhookVerified: false,
-        },
-      },
-      bank_transfer: {
-        kind: 'bank_transfer',
-        enabled: false,
-        environment: 'sandbox',
-        mode: 'sepa_swift_reference',
-        currencies: ['EUR', 'USD'],
-        notes: 'Référence unique par commande, justificatif et validation manuelle ou API bancaire.',
-        settings: {
-          ibanPlaceholder: '',
-          bicPlaceholder: '',
-          beneficiaryName: '',
-          allowPartialPayments: true,
-          autoOpenBankingHook: false,
-        },
-      },
-      crypto: {
-        kind: 'crypto',
-        enabled: false,
-        environment: 'sandbox',
-        mode: 'direct_merchant_wallet',
-        currencies: ['BTC', 'ETH', 'USDT', 'USDC'],
-        notes: 'Vérification blockchain serveur obligatoire ; capture d’écran jamais suffisante.',
-        settings: {
-          architecture: 'direct_wallet',
-          btcNetwork: 'bitcoin_mainnet',
-          evmNetwork: 'ethereum_erc20',
-          minConfirmations: 2,
-          gatewayName: 'BTCPay Server / Direct RPC',
-        },
-      },
-      acquiring_card: {
-        kind: 'acquiring_card',
-        enabled: false,
-        environment: 'sandbox',
-        mode: 'hosted_page_acquirer',
-        currencies: ['EUR', 'USD'],
-        notes: 'Contrat banque acquéreuse ou passerelle bancaire sans Stripe/Mollie ; tokenisation & 3DS.',
-        settings: {
-          architecture: 'bank_gateway',
-          providerName: 'Banque acquéreuse / Payplug / Adyen / Monext',
-          threeDSecureRequired: true,
-          pciScope: 'SAQ-A (Hosted / Tokenized)',
-          kycKybRequired: true,
-        },
-      },
-      stripe: {
-        kind: 'stripe',
-        enabled: false,
-        environment: 'sandbox',
-        mode: 'checkout_and_payment_intents',
-        currencies: ['EUR', 'USD', 'GBP', 'CAD'],
-        notes: 'Stripe Checkout / PaymentIntents + webhooks HMAC signés (STRIPE_WEBHOOK_SECRET).',
-        settings: {
-          captureMethod: 'automatic',
-          threeDSecureAutomatic: true,
-          webhookIdempotency: true,
-          pciScope: 'SAQ-A (Stripe Elements / Checkout)',
-        },
-      },
-      mobile_money: {
-        kind: 'mobile_money',
-        enabled: false,
-        environment: 'sandbox',
-        mode: 'paystack_fedapay_momo',
-        currencies: ['XOF', 'XAF', 'NGN', 'GHS', 'KES', 'USD'],
-        notes: 'Mobile Money (MTN MoMo, Orange Money, Wave, Moov) via FedaPay, Paystack ou Flutterwave + webhooks HMAC.',
-        settings: {
-          gateway: 'fedapay_or_paystack',
-          operators: 'MTN MoMo, Orange Money, Wave, Moov',
-          webhookSignatureHeader: 'x-fedapay-signature / x-paystack-signature',
-          serverVerifyRequired: true,
-        },
-      },
-    },
+    adapters,
     eligibility: {
       merchantCountry: 'FR',
       customerRegions: ['EU', 'International'],
@@ -152,14 +255,172 @@ export function createInitialAuditorSummary(): AuditorOutputSummary {
     lastAuditedAt: null,
     findingsCount: 0,
     appliedRepairsCount: 0,
+    inventoryItems: [],
+    diagnosticRows: [],
+    lastPatchInstructions: '',
+  };
+}
+
+export const DEFAULT_GROWTH_PLATFORM_DEFS: Array<{ platformId: string; label: string }> = [
+  { platformId: 'google_ads', label: 'Google Ads (Search / PMax)' },
+  { platformId: 'youtube_ads', label: 'YouTube Ads (Vidéo / Discovery)' },
+  { platformId: 'meta_facebook', label: 'Meta Ads — Facebook' },
+  { platformId: 'meta_instagram', label: 'Meta Ads — Instagram' },
+  { platformId: 'tiktok_ads', label: 'TikTok Ads' },
+  { platformId: 'microsoft_ads', label: 'Microsoft / Bing Ads' },
+  { platformId: 'linkedin_ads', label: 'LinkedIn Ads (B2B)' },
+  { platformId: 'pinterest_ads', label: 'Pinterest Ads' },
+  { platformId: 'snapchat_ads', label: 'Snapchat Ads' },
+  { platformId: 'x_ads', label: 'X (Twitter) Ads' },
+  { platformId: 'reddit_ads', label: 'Reddit Ads' },
+  { platformId: 'amazon_ads', label: 'Amazon Ads (E-commerce)' },
+  { platformId: 'programmatic', label: 'Programmatique / Native / DSP' },
+];
+
+export function createDefaultGrowthPlatforms(): Record<string, GrowthPlatformConfig> {
+  const out: Record<string, GrowthPlatformConfig> = {};
+  for (const item of DEFAULT_GROWTH_PLATFORM_DEFS) {
+    out[item.platformId] = {
+      platformId: item.platformId,
+      label: item.label,
+      enabled: item.platformId === 'google_ads' || item.platformId === 'meta_facebook',
+      status: 'non_configure',
+      accountId: '',
+      pixelOrTagId: '',
+      conversionApiEnabled: false,
+      notes: '',
+    };
+  }
+  return out;
+}
+
+export function createDefaultGrowthScenarios(currency = 'EUR', baseBudget = 300): GrowthBudgetScenario[] {
+  const safeBase = Number.isFinite(baseBudget) && baseBudget > 0 ? baseBudget : 300;
+  return [
+    {
+      id: 'prudent',
+      label: 'Scénario Prudent (Apprentissage & Validation)',
+      monthlyBudget: Math.max(100, Math.round(safeBase * 0.6)),
+      currency,
+      testSharePct: 40,
+      validationSharePct: 30,
+      optimizationSharePct: 15,
+      scalingSharePct: 5,
+      reserveSharePct: 10,
+      estimatedCpc: 0.9,
+      estimatedConversionRatePct: 1.5,
+      averageOrderValue: 65,
+      grossMarginPct: 60,
+      hypothesisDisclaimer: 'Hypothèses conservatrices indicatives à valider après 14 jours de diffusion réelle.',
+    },
+    {
+      id: 'intermediaire',
+      label: 'Scénario Intermédiaire (Équilibre Acquisition)',
+      monthlyBudget: Math.max(250, Math.round(safeBase)),
+      currency,
+      testSharePct: 25,
+      validationSharePct: 25,
+      optimizationSharePct: 25,
+      scalingSharePct: 15,
+      reserveSharePct: 10,
+      estimatedCpc: 0.75,
+      estimatedConversionRatePct: 2.2,
+      averageOrderValue: 75,
+      grossMarginPct: 62,
+      hypothesisDisclaimer: 'Scénario cible sous réserve de qualité du tunnel de conversion et du suivi CAPI.',
+    },
+    {
+      id: 'ambitieux',
+      label: 'Scénario Ambitieux (Croissance & Retargeting)',
+      monthlyBudget: Math.max(600, Math.round(safeBase * 2.2)),
+      currency,
+      testSharePct: 15,
+      validationSharePct: 20,
+      optimizationSharePct: 25,
+      scalingSharePct: 30,
+      reserveSharePct: 10,
+      estimatedCpc: 0.68,
+      estimatedConversionRatePct: 2.8,
+      averageOrderValue: 85,
+      grossMarginPct: 65,
+      hypothesisDisclaimer: 'Projection haute conditionnée à un taux de conversion stabilisé et au contrôle de saturation.',
+    },
+  ];
+}
+
+export function createInitialGrowthCenter(): GrowthCenterOutput {
+  return {
+    operatingMode: 'self',
+    clientProfile: {
+      clientName: '',
+      domain: '',
+      managedPages: '',
+      adAccountRef: '',
+      offerSummary: '',
+    },
+    geography: {
+      ownerCountry: 'France',
+      targetCountries: 'France, Belgique, Suisse',
+      targetRegionsOrCities: '',
+      reachScope: 'national',
+      currency: 'EUR',
+      language: 'fr-FR',
+      timezone: 'Europe/Paris',
+    },
+    auditSourceMode: 'project',
+    targetUrl: '',
+    sectorPolicyFocus: 'general',
+    lastUrlAudit: null,
+    platforms: createDefaultGrowthPlatforms(),
+    scenarios: createDefaultGrowthScenarios('EUR', 300),
+    strategySummary: null,
+    campaignsPack: null,
+    boostGuideMarkdown: '',
+    lastUpdatedAt: null,
   };
 }
 
 export function createInitialOutputs(partial?: Partial<ProjectOutputs> | null): ProjectOutputs {
   const baseBuilder = createInitialBuilderHub();
   const baseIntegration = createInitialIntegrationCenter();
+  const baseDeployment = createInitialDeploymentCenter();
   const basePayment = createInitialPaymentArchitecture();
   const baseAuditor = createInitialAuditorSummary();
+  const baseGrowth = createInitialGrowthCenter();
+
+  const mergedAdapters = { ...basePayment.adapters };
+  const partialAdapters = partial?.paymentArchitecture?.adapters;
+  if (partialAdapters && typeof partialAdapters === 'object') {
+    for (const key of Object.keys(basePayment.adapters) as PaymentMethodKind[]) {
+      if (partialAdapters[key]) {
+        mergedAdapters[key] = {
+          ...basePayment.adapters[key],
+          ...partialAdapters[key],
+        };
+      }
+    }
+  }
+
+  const mergedGrowthPlatforms = { ...baseGrowth.platforms };
+  if (partial?.growthCenter?.platforms && typeof partial.growthCenter.platforms === 'object') {
+    for (const [k, v] of Object.entries(partial.growthCenter.platforms)) {
+      if (v && typeof v === 'object') {
+        mergedGrowthPlatforms[k] = {
+          ...(mergedGrowthPlatforms[k] || {
+            platformId: k,
+            label: v.label || k,
+            enabled: false,
+            status: 'non_configure',
+            accountId: '',
+            pixelOrTagId: '',
+            conversionApiEnabled: false,
+            notes: '',
+          }),
+          ...v,
+        };
+      }
+    }
+  }
 
   return {
     workflowAnalysis: partial?.workflowAnalysis ?? null,
@@ -177,38 +438,22 @@ export function createInitialOutputs(partial?: Partial<ProjectOutputs> | null): 
       ...baseIntegration,
       ...(partial?.integrationCenter || {}),
       services: Object.fromEntries(
-        Object.entries(partial?.integrationCenter?.services || {}).filter(([, v]) => Boolean(v && typeof v === 'object'))
+        Object.entries(partial?.integrationCenter?.services || {}).filter(([, v]) =>
+          Boolean(v && typeof v === 'object')
+        )
       ),
+    },
+    deploymentCenter: {
+      ...baseDeployment,
+      ...(partial?.deploymentCenter || {}),
+      checklistCompleted: Array.isArray(partial?.deploymentCenter?.checklistCompleted)
+        ? partial.deploymentCenter.checklistCompleted.filter((x): x is string => typeof x === 'string')
+        : [],
     },
     paymentArchitecture: {
       ...basePayment,
       ...(partial?.paymentArchitecture || {}),
-      adapters: {
-        paypal: {
-          ...basePayment.adapters.paypal,
-          ...(partial?.paymentArchitecture?.adapters?.paypal || {}),
-        },
-        bank_transfer: {
-          ...basePayment.adapters.bank_transfer,
-          ...(partial?.paymentArchitecture?.adapters?.bank_transfer || {}),
-        },
-        crypto: {
-          ...basePayment.adapters.crypto,
-          ...(partial?.paymentArchitecture?.adapters?.crypto || {}),
-        },
-        acquiring_card: {
-          ...basePayment.adapters.acquiring_card,
-          ...(partial?.paymentArchitecture?.adapters?.acquiring_card || {}),
-        },
-        stripe: {
-          ...basePayment.adapters.stripe,
-          ...(partial?.paymentArchitecture?.adapters?.stripe || {}),
-        },
-        mobile_money: {
-          ...basePayment.adapters.mobile_money,
-          ...(partial?.paymentArchitecture?.adapters?.mobile_money || {}),
-        },
-      },
+      adapters: mergedAdapters,
       eligibility: {
         ...basePayment.eligibility,
         ...(partial?.paymentArchitecture?.eligibility || {}),
@@ -217,6 +462,33 @@ export function createInitialOutputs(partial?: Partial<ProjectOutputs> | null): 
     auditor: {
       ...baseAuditor,
       ...(partial?.auditor || {}),
+      inventoryItems: Array.isArray(partial?.auditor?.inventoryItems)
+        ? partial.auditor.inventoryItems
+        : [],
+      diagnosticRows: Array.isArray(partial?.auditor?.diagnosticRows)
+        ? partial.auditor.diagnosticRows
+        : [],
+      lastPatchInstructions:
+        typeof partial?.auditor?.lastPatchInstructions === 'string'
+          ? partial.auditor.lastPatchInstructions
+          : '',
+    },
+    growthCenter: {
+      ...baseGrowth,
+      ...(partial?.growthCenter || {}),
+      clientProfile: {
+        ...baseGrowth.clientProfile,
+        ...(partial?.growthCenter?.clientProfile || {}),
+      },
+      geography: {
+        ...baseGrowth.geography,
+        ...(partial?.growthCenter?.geography || {}),
+      },
+      platforms: mergedGrowthPlatforms,
+      scenarios:
+        Array.isArray(partial?.growthCenter?.scenarios) && partial.growthCenter.scenarios.length > 0
+          ? partial.growthCenter.scenarios
+          : baseGrowth.scenarios,
     },
   };
 }
@@ -231,12 +503,17 @@ export function normalizeFramingData(raw?: Partial<FramingData> | null): Framing
       targetAudience: raw?.identity?.targetAudience || 'PME, indépendants et équipes produit',
       ambitionLevel: raw?.identity?.ambitionLevel || 'professionnel',
     },
-    projectTypes: Array.isArray(raw?.projectTypes) ? raw.projectTypes.filter((x): x is string => typeof x === 'string') : ['saas_b2b'],
-    selectedFeatures: Array.isArray(raw?.selectedFeatures) ? raw.selectedFeatures.filter((x): x is string => typeof x === 'string') : [],
+    projectTypes: Array.isArray(raw?.projectTypes)
+      ? raw.projectTypes.filter((x): x is string => typeof x === 'string')
+      : ['saas_b2b'],
+    selectedFeatures: Array.isArray(raw?.selectedFeatures)
+      ? raw.selectedFeatures.filter((x): x is string => typeof x === 'string')
+      : [],
     workflowDescription: typeof raw?.workflowDescription === 'string' ? raw.workflowDescription : '',
     technicalNeeds: {
       estimatedUsers: raw?.technicalNeeds?.estimatedUsers || '100 - 1 000 utilisateurs/mois',
-      storageNeeds: raw?.technicalNeeds?.storageNeeds || 'Documents JSON et pièces jointes légères (< 5 Go)',
+      storageNeeds:
+        raw?.technicalNeeds?.storageNeeds || 'Documents JSON et pièces jointes légères (< 5 Go)',
       authRequired: raw?.technicalNeeds?.authRequired ?? true,
       paymentsRequired: raw?.technicalNeeds?.paymentsRequired ?? false,
       realtimeRequired: raw?.technicalNeeds?.realtimeRequired ?? false,
@@ -246,15 +523,17 @@ export function normalizeFramingData(raw?: Partial<FramingData> | null): Framing
     },
     budget: {
       globalPreference: raw?.budget?.globalPreference || 'freemium',
-      maxMonthlyBudget: typeof raw?.budget?.maxMonthlyBudget === 'number' && Number.isFinite(raw.budget.maxMonthlyBudget)
-        ? raw.budget.maxMonthlyBudget
-        : 0,
+      maxMonthlyBudget:
+        typeof raw?.budget?.maxMonthlyBudget === 'number' && Number.isFinite(raw.budget.maxMonthlyBudget)
+          ? raw.budget.maxMonthlyBudget
+          : 0,
       currency: raw?.budget?.currency || 'EUR',
     },
     marketing: {
-      monthlyAdBudget: typeof raw?.marketing?.monthlyAdBudget === 'number' && Number.isFinite(raw.marketing.monthlyAdBudget)
-        ? raw.marketing.monthlyAdBudget
-        : 0,
+      monthlyAdBudget:
+        typeof raw?.marketing?.monthlyAdBudget === 'number' && Number.isFinite(raw.marketing.monthlyAdBudget)
+          ? raw.marketing.monthlyAdBudget
+          : 0,
       monetizationModel: raw?.marketing?.monetizationModel || 'Freemium + Abonnement mensuel',
       geographicScope: raw?.marketing?.geographicScope || 'Francophonie / Europe',
       primaryChannels: Array.isArray(raw?.marketing?.primaryChannels)
@@ -267,18 +546,19 @@ export function normalizeFramingData(raw?: Partial<FramingData> | null): Framing
       currentStack: raw?.existingProject?.currentStack || '',
       updateGoals: raw?.existingProject?.updateGoals || '',
       selectedStrategy: raw?.existingProject?.selectedStrategy || 'fusion_intelligente',
+      uploadedDocuments: Array.isArray(raw?.existingProject?.uploadedDocuments)
+        ? raw.existingProject.uploadedDocuments
+            .filter((d) => Boolean(d && typeof d.name === 'string'))
+            .map((d) => ({
+              name: String(d.name),
+              docType: String(d.docType || 'markdown'),
+              textExtract: String(d.textExtract || ''),
+            }))
+        : [],
     },
   };
 }
 
-/**
- * Normalisation récursive stricte pour Firestore :
- * - Supprime toute propriété dont la valeur est `undefined` (sans jamais écraser les autres valeurs).
- * - Filtre les trous `undefined` dans les tableaux et normalise chaque élément récursivement.
- * - Convertit `NaN` / `Infinity` en `null`.
- * - Convertit les objets `Date` en chaîne ISO.
- * - Préserve les FieldValue Firestore (ex. serverTimestamp()) via détection de propriété interne `_methodName`.
- */
 export function normalizeForFirestore<T>(value: T, depth = 0): T {
   if (depth > 24) {
     return null as unknown as T;
@@ -308,7 +588,6 @@ export function normalizeForFirestore<T>(value: T, depth = 0): T {
     return value.toISOString() as unknown as T;
   }
 
-  // Préserver les sentinelles Firestore (serverTimestamp, increment, deleteField...)
   if (
     typeof value === 'object' &&
     value !== null &&
@@ -352,29 +631,34 @@ export function sanitizeFirestoreDocId(rawId: string): string {
 }
 
 export function normalizeProjectRecord(
-  raw: Partial<StudioProject> & { id: string },
+  raw: Partial<ProjectRecord> & { id: string },
   fallbackOwnerId = 'local_owner'
-): StudioProject {
+): ProjectRecord {
   const now = new Date().toISOString();
   const safeId = sanitizeFirestoreDocId(raw.id);
   const framingData = normalizeFramingData(raw.framingData);
   const outputs = createInitialOutputs(raw.outputs);
 
-  const normalized: StudioProject = {
+  const normalized: ProjectRecord = {
     id: safeId,
-    ownerId: typeof raw.ownerId === 'string' && raw.ownerId.trim() ? raw.ownerId.trim() : fallbackOwnerId,
+    ownerId:
+      typeof raw.ownerId === 'string' && raw.ownerId.trim() ? raw.ownerId.trim() : fallbackOwnerId,
     name: (raw.name || framingData.identity.name || 'Nouveau Projet Numérique').slice(0, 200),
     brandName: (raw.brandName ?? framingData.identity.brandName ?? '').slice(0, 200),
     status: raw.status || 'preparation',
     ambitionLevel: raw.ambitionLevel || framingData.identity.ambitionLevel || 'professionnel',
     sector: (raw.sector ?? framingData.identity.sector ?? '').slice(0, 160),
     targetAI: (raw.targetAI || 'Google AI Studio').slice(0, 80),
-    projectTypes: Array.isArray(raw.projectTypes) ? raw.projectTypes.slice(0, 30) : framingData.projectTypes.slice(0, 30),
-    promptsCount: typeof raw.promptsCount === 'number' && Number.isInteger(raw.promptsCount) && raw.promptsCount >= 0
-      ? raw.promptsCount
-      : 0,
+    projectTypes: Array.isArray(raw.projectTypes)
+      ? raw.projectTypes.slice(0, 30)
+      : framingData.projectTypes.slice(0, 30),
+    promptsCount:
+      typeof raw.promptsCount === 'number' && Number.isInteger(raw.promptsCount) && raw.promptsCount >= 0
+        ? raw.promptsCount
+        : 0,
     framingData,
     outputs,
+    syncState: raw.syncState || 'local_only',
     createdAt: typeof raw.createdAt === 'string' && raw.createdAt ? raw.createdAt : now,
     updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : now,
   };
@@ -382,9 +666,6 @@ export function normalizeProjectRecord(
   return normalizeForFirestore(normalized);
 }
 
-/**
- * Vérifie qu'un objet ne contient aucune valeur `undefined` imbriquée (utilisé en validation & tests).
- */
 export function findUndefinedPaths(value: unknown, prefix = ''): string[] {
   const paths: string[] = [];
   if (value === undefined) {

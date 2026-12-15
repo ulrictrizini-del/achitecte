@@ -1,8 +1,38 @@
-import { auth } from '../firebase';
+import { auth, isOpenAccessEnabled } from '../firebase';
+import type {
+  AiDiagnosticLogEntry,
+  AiExecutionMeta,
+  AiExecutionMode,
+  GrowthUrlAuditReport,
+} from '../types/studio';
+import { getGlobalAiConfig } from '../utils/aiConfig';
+
+export class ApiClientError extends Error {
+  httpStatus: number;
+  errorCode: string;
+  providerTried?: string;
+  modelTried?: string;
+
+  constructor(params: {
+    message: string;
+    httpStatus: number;
+    errorCode?: string;
+    providerTried?: string;
+    modelTried?: string;
+  }) {
+    super(params.message);
+    this.name = 'ApiClientError';
+    this.httpStatus = params.httpStatus;
+    this.errorCode = params.errorCode || `HTTP_${params.httpStatus}`;
+    this.providerTried = params.providerTried;
+    this.modelTried = params.modelTried;
+  }
+}
 
 async function getAuthHeaders(): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
+    'x-studio-open-access': isOpenAccessEnabled() ? '1' : '0',
   };
   const user = auth.currentUser;
   if (user) {
@@ -12,7 +42,7 @@ async function getAuthHeaders(): Promise<Record<string, string>> {
   return headers;
 }
 
-async function apiRequest<T>(path: string, options?: RequestInit): Promise<T> {
+export async function apiRequest<T>(path: string, options?: RequestInit): Promise<T> {
   const headers = await getAuthHeaders();
   const resp = await fetch(path, {
     ...options,
@@ -22,16 +52,59 @@ async function apiRequest<T>(path: string, options?: RequestInit): Promise<T> {
     },
   });
 
-  const data = (await resp.json().catch(() => ({}))) as T & { error?: string };
+  const data = (await resp.json().catch(() => ({}))) as T & {
+    error?: string;
+    errorCode?: string;
+    httpStatus?: number;
+    providerTried?: string;
+    modelTried?: string;
+  };
   if (!resp.ok) {
-    throw new Error(data.error || `Erreur serveur HTTP ${resp.status}`);
+    throw new ApiClientError({
+      message: data.error || `Erreur serveur HTTP ${resp.status}`,
+      httpStatus: data.httpStatus || resp.status,
+      errorCode: data.errorCode,
+      providerTried: data.providerTried,
+      modelTried: data.modelTried,
+    });
   }
   return data;
+}
+
+function enrichAiPayload(payload: Record<string, unknown>): Record<string, unknown> {
+  const globalCfg = getGlobalAiConfig();
+  return {
+    providerId: globalCfg.providerId,
+    model: globalCfg.model,
+    executionMode: globalCfg.executionMode,
+    ...(globalCfg.customBaseUrl ? { customBaseUrl: globalCfg.customBaseUrl } : {}),
+    ...payload,
+  };
+}
+
+export async function authorizedApiGet<T = Record<string, unknown>>(
+  path: string,
+  signal?: AbortSignal
+): Promise<T> {
+  return apiRequest<T>(path, { method: 'GET', signal });
+}
+
+export async function authorizedApiPost<T = Record<string, unknown>>(
+  path: string,
+  body: unknown,
+  signal?: AbortSignal
+): Promise<T> {
+  return apiRequest<T>(path, {
+    method: 'POST',
+    body: JSON.stringify(body ?? {}),
+    signal,
+  });
 }
 
 export interface SessionInfo {
   ok: boolean;
   authorized: boolean;
+  openAccessMode?: boolean;
   uid?: string;
   email?: string;
   emailVerified?: boolean;
@@ -58,6 +131,7 @@ export interface ModelsDiscoveryResponse {
     availableModels: string[];
     configured: boolean;
     supportsInteractionsApi: boolean;
+    supportsStreaming?: boolean;
   }>;
   gemini: {
     configured: boolean;
@@ -70,49 +144,222 @@ export interface ModelsDiscoveryResponse {
   checkedAt: string;
 }
 
+export async function streamAiResponse(params: {
+  contents: string;
+  systemInstruction?: string;
+  providerId?: string;
+  model?: string;
+  executionMode?: AiExecutionMode;
+  customBaseUrl?: string;
+  signal?: AbortSignal;
+  onChunk: (accumulatedText: string, delta: string) => void;
+}): Promise<{
+  text: string;
+  useLocalDeterministic?: boolean;
+  aiMeta?: AiExecutionMeta;
+}> {
+  const headers = await getAuthHeaders();
+  const payload = enrichAiPayload({
+    contents: params.contents,
+    systemInstruction: params.systemInstruction,
+    ...(params.providerId ? { providerId: params.providerId } : {}),
+    ...(params.model ? { model: params.model } : {}),
+    ...(params.executionMode ? { executionMode: params.executionMode } : {}),
+    ...(params.customBaseUrl ? { customBaseUrl: params.customBaseUrl } : {}),
+  });
+
+  const resp = await fetch('/api/ai/stream', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+    signal: params.signal,
+  });
+
+  if (!resp.ok || !resp.body) {
+    const errJson = (await resp.json().catch(() => ({}))) as {
+      error?: string;
+      errorCode?: string;
+      httpStatus?: number;
+      providerTried?: string;
+      modelTried?: string;
+    };
+    throw new ApiClientError({
+      message: errJson.error || `Erreur SSE HTTP ${resp.status}`,
+      httpStatus: errJson.httpStatus || resp.status,
+      errorCode: errJson.errorCode,
+      providerTried: errJson.providerTried,
+      modelTried: errJson.modelTried,
+    });
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let fullText = '';
+  let finalMeta: AiExecutionMeta | undefined;
+  let useLocalDeterministic = false;
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() || '';
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) continue;
+      const rawData = trimmed.slice(5).trim();
+      if (!rawData) continue;
+      const evt = JSON.parse(rawData) as {
+        chunk?: string;
+        done?: boolean;
+        useLocalDeterministic?: boolean;
+        meta?: AiExecutionMeta;
+        error?: string;
+        errorCode?: string;
+        httpStatus?: number;
+        providerTried?: string;
+        modelTried?: string;
+      };
+      if (evt.error) {
+        throw new ApiClientError({
+          message: evt.error,
+          httpStatus: evt.httpStatus || 502,
+          errorCode: evt.errorCode,
+          providerTried: evt.providerTried,
+          modelTried: evt.modelTried,
+        });
+      }
+      if (evt.chunk) {
+        fullText += evt.chunk;
+        params.onChunk(fullText, evt.chunk);
+      }
+      if (evt.meta) finalMeta = evt.meta;
+      if (evt.useLocalDeterministic) useLocalDeterministic = true;
+    }
+  }
+
+  return {
+    text: fullText,
+    useLocalDeterministic,
+    aiMeta: finalMeta,
+  };
+}
+
 export const studioApi = {
   health: () => apiRequest<{ ok: boolean; status: string; timestamp: string }>('/api/health'),
   checkSession: () => apiRequest<SessionInfo>('/api/auth/session'),
   discoverModels: () => apiRequest<ModelsDiscoveryResponse>('/api/ai/models'),
-
-  analyzeWorkflow: (payload: Record<string, unknown>) =>
-    apiRequest<Record<string, unknown>>('/api/ai/analyze-workflow', {
+  getAiDiagnostics: () =>
+    apiRequest<{
+      ok: boolean;
+      providers: ModelsDiscoveryResponse['providers'];
+      logs: AiDiagnosticLogEntry[];
+      checkedAt: string;
+    }>('/api/ai/diagnostics'),
+  getAiLogs: (limit = 40) =>
+    apiRequest<{ ok: boolean; logs: AiDiagnosticLogEntry[]; checkedAt: string }>(
+      `/api/ai/logs?limit=${encodeURIComponent(String(limit))}`
+    ),
+  runLiveAiDiagnosis: (payload: {
+    providerId: string;
+    model?: string;
+    baseUrl?: string;
+    customPrompt?: string;
+    runLiveProbe?: boolean;
+  }) =>
+    apiRequest<{
+      ok: boolean;
+      reachable: boolean;
+      configured?: boolean;
+      httpStatus?: number;
+      errorCode?: string;
+      testedModel?: string;
+      modelOutputPreview?: string;
+      verifiedModels?: string[];
+      recommendedModel?: string | null;
+      interactionsApiSupportedInSdk?: boolean;
+      latencyMs?: number;
+      message: string;
+    }>('/api/ai/diagnose', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  suggestFeatures: (payload: Record<string, unknown>) =>
-    apiRequest<{ suggestions?: Array<{ featureId: string; name: string; priority: string; rationale: string }> }>(
-      '/api/ai/suggest-features',
+
+  analyzeWorkflow: (payload: Record<string, unknown>, signal?: AbortSignal) =>
+    apiRequest<Record<string, unknown> & { useLocalDeterministic?: boolean; aiMeta?: AiExecutionMeta }>(
+      '/api/ai/analyze-workflow',
       {
         method: 'POST',
-        body: JSON.stringify(payload),
+        body: JSON.stringify(enrichAiPayload(payload)),
+        signal,
       }
     ),
-  generateArchitecture: (payload: Record<string, unknown>) =>
-    apiRequest<Record<string, unknown>>('/api/ai/architecture-and-stack', {
+  suggestFeatures: (payload: Record<string, unknown>, signal?: AbortSignal) =>
+    apiRequest<{
+      suggestions?: Array<{ featureId: string; name: string; priority: string; rationale: string }>;
+      useLocalDeterministic?: boolean;
+      aiMeta?: AiExecutionMeta;
+    }>('/api/ai/suggest-features', {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify(enrichAiPayload(payload)),
+      signal,
     }),
-  generatePrompt: (payload: Record<string, unknown>) =>
-    apiRequest<{ prompt: string; modelUsed?: string; mode: string; generatedAt: string }>('/api/ai/generate-prompt', {
+  generateArchitecture: (payload: Record<string, unknown>, signal?: AbortSignal) =>
+    apiRequest<Record<string, unknown> & { useLocalDeterministic?: boolean; aiMeta?: AiExecutionMeta }>(
+      '/api/ai/architecture-and-stack',
+      {
+        method: 'POST',
+        body: JSON.stringify(enrichAiPayload(payload)),
+        signal,
+      }
+    ),
+  generatePrompt: (payload: Record<string, unknown>, signal?: AbortSignal) =>
+    apiRequest<{
+      prompt?: string;
+      promptFormat?: 'execution' | 'technical_spec';
+      modelUsed?: string;
+      mode?: string;
+      useLocalDeterministic?: boolean;
+      aiMeta?: AiExecutionMeta;
+      generatedAt: string;
+    }>('/api/ai/generate-prompt', {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify(enrichAiPayload(payload)),
+      signal,
     }),
-  analyzeExistingProject: (payload: Record<string, unknown>) =>
-    apiRequest<Record<string, unknown>>('/api/ai/analyze-existing-project', {
+  analyzeExistingProject: (payload: Record<string, unknown>, signal?: AbortSignal) =>
+    apiRequest<Record<string, unknown> & { useLocalDeterministic?: boolean; aiMeta?: AiExecutionMeta }>(
+      '/api/ai/analyze-existing-project',
+      {
+        method: 'POST',
+        body: JSON.stringify(enrichAiPayload(payload)),
+        signal,
+      }
+    ),
+  generateUpdatePrompt: (payload: Record<string, unknown>, signal?: AbortSignal) =>
+    apiRequest<{
+      prompt?: string;
+      promptFormat?: 'execution' | 'technical_spec';
+      modelUsed?: string;
+      mode?: string;
+      useLocalDeterministic?: boolean;
+      aiMeta?: AiExecutionMeta;
+      generatedAt: string;
+    }>('/api/ai/generate-update-prompt', {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify(enrichAiPayload(payload)),
+      signal,
     }),
-  generateUpdatePrompt: (payload: Record<string, unknown>) =>
-    apiRequest<{ prompt: string; mode: string; generatedAt: string }>('/api/ai/generate-update-prompt', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-  generateMarketing: (payload: Record<string, unknown>) =>
-    apiRequest<Record<string, unknown>>('/api/ai/generate-marketing', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  generateMarketing: (payload: Record<string, unknown>, signal?: AbortSignal) =>
+    apiRequest<Record<string, unknown> & { useLocalDeterministic?: boolean; aiMeta?: AiExecutionMeta }>(
+      '/api/ai/generate-marketing',
+      {
+        method: 'POST',
+        body: JSON.stringify(enrichAiPayload(payload)),
+        signal,
+      }
+    ),
 
   // Builder Hub & Bolt.diy
   getServerProviders: () =>
@@ -139,11 +386,14 @@ export const studioApi = {
     baseUrl?: string;
     apiKey?: string;
     runLiveProbe?: boolean;
+    customPrompt?: string;
   }) =>
     apiRequest<{
       ok: boolean;
       reachable: boolean;
       configured?: boolean;
+      httpStatus?: number;
+      errorCode?: string;
       testedModel?: string;
       modelOutputPreview?: string;
       verifiedModels?: string[];
@@ -184,10 +434,13 @@ export const studioApi = {
       }
     ),
   revokeVaultSecrets: (projectId: string, serviceId: string, fieldKeys?: string[]) =>
-    apiRequest<{ ok: boolean; revokedCount: number; message: string }>('/api/integration-center/vault/revoke', {
-      method: 'POST',
-      body: JSON.stringify({ projectId, serviceId, fieldKeys }),
-    }),
+    apiRequest<{ ok: boolean; revokedCount: number; message: string }>(
+      '/api/integration-center/vault/revoke',
+      {
+        method: 'POST',
+        body: JSON.stringify({ projectId, serviceId, fieldKeys }),
+      }
+    ),
   verifyIntegration: (payload: {
     projectId: string;
     serviceId: string;
@@ -254,7 +507,11 @@ export const studioApi = {
         body: JSON.stringify(payload),
       }
     ),
-  verifyCryptoTx: (payload: { network: 'bitcoin' | 'ethereum' | 'tron'; txHash: string; expectedAddress?: string }) =>
+  verifyCryptoTx: (payload: {
+    network: 'bitcoin' | 'ethereum' | 'tron' | 'polygon';
+    txHash: string;
+    expectedAddress?: string;
+  }) =>
     apiRequest<{ ok: boolean; verified: boolean; confirmations: number; status: string; message: string }>(
       '/api/payments/crypto/verify',
       {
@@ -282,22 +539,76 @@ export const studioApi = {
     }),
 
   // AI Project Auditor & Repair
-  analyzeAudit: (payload: Record<string, unknown>) =>
-    apiRequest<{ ok: boolean; modelUsed?: string; report: Record<string, unknown>; generatedAt: string }>(
-      '/api/auditor/analyze',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    ),
-  generateAuditorRepair: (payload: Record<string, unknown>) =>
-    apiRequest<{ ok: boolean; patchInstructions: string; generatedAt: string }>('/api/auditor/repair-prompt', {
+  getAuditorInventory: (payload: Record<string, unknown>, signal?: AbortSignal) =>
+    apiRequest<{
+      ok: boolean;
+      items: Array<Record<string, unknown>>;
+      publicSiteItems?: Array<Record<string, unknown>>;
+      adminSpaceItems?: Array<Record<string, unknown>>;
+      allItems?: Array<Record<string, unknown>>;
+      generatedAt?: string;
+    }>('/api/auditor/inventory', {
       method: 'POST',
       body: JSON.stringify(payload),
+      signal,
+    }),
+  analyzeAudit: (payload: Record<string, unknown>, signal?: AbortSignal) =>
+    apiRequest<{
+      ok: boolean;
+      modelUsed?: string;
+      useLocalDeterministic?: boolean;
+      aiMeta?: AiExecutionMeta;
+      report: Record<string, unknown>;
+      generatedAt: string;
+    }>('/api/auditor/analyze', {
+      method: 'POST',
+      body: JSON.stringify(enrichAiPayload(payload)),
+      signal,
+    }),
+  generateAuditorRepair: (payload: Record<string, unknown>, signal?: AbortSignal) =>
+    apiRequest<{
+      ok: boolean;
+      patchInstructions: string;
+      aiMeta?: AiExecutionMeta;
+      generatedAt: string;
+    }>('/api/auditor/repair-prompt', {
+      method: 'POST',
+      body: JSON.stringify(enrichAiPayload(payload)),
+      signal,
     }),
   verifyAuditUrl: (url: string) =>
     apiRequest<Record<string, unknown>>('/api/auditor/verify-url', {
       method: 'POST',
       body: JSON.stringify({ url }),
+    }),
+
+  // Centre Publicité et Croissance
+  analyzeGrowthUrl: (url: string, signal?: AbortSignal) =>
+    apiRequest<{ ok: boolean; report: GrowthUrlAuditReport }>('/api/growth/analyze-url', {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+      signal,
+    }),
+  generateGrowthStrategy: (payload: Record<string, unknown>, signal?: AbortSignal) =>
+    apiRequest<{
+      ok: boolean;
+      strategy: Record<string, unknown>;
+      aiMeta?: AiExecutionMeta;
+      generatedAt: string;
+    }>('/api/growth/generate-strategy', {
+      method: 'POST',
+      body: JSON.stringify(enrichAiPayload(payload)),
+      signal,
+    }),
+  generateGrowthCampaigns: (payload: Record<string, unknown>, signal?: AbortSignal) =>
+    apiRequest<{
+      ok: boolean;
+      campaignsPack: Record<string, unknown>;
+      aiMeta?: AiExecutionMeta;
+      generatedAt: string;
+    }>('/api/growth/generate-campaigns', {
+      method: 'POST',
+      body: JSON.stringify(enrichAiPayload(payload)),
+      signal,
     }),
 };

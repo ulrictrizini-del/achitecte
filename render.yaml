@@ -10,11 +10,11 @@ services:
     envVars:
       # --- A. Variables publiques frontend (aucun secret avec VITE_) ---
       - key: VITE_OWNER_EMAIL
-        value: gabaski484@gmail.com
+        value: ulrichzamb@gmail.com
 
       # --- B. Variables serveur non sensibles ---
       - key: OWNER_EMAIL
-        value: gabaski484@gmail.com
+        value: ulrichzamb@gmail.com
       - key: NODE_ENV
         value: production
 

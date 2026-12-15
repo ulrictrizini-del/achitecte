@@ -35,7 +35,7 @@ export const DIRTY_DOZEN_PAYLOADS = [
   {
     id: 'DD-04',
     name: 'Unverified email admin spoof',
-    auth: { uid: 'spoof', email: 'gabaski484@gmail.com', email_verified: false },
+    auth: { uid: 'spoof', email: 'ulrichzamb@gmail.com', email_verified: false },
     collection: 'catalog_items/item1',
     operation: 'create',
     expected: 'PERMISSION_DENIED',
